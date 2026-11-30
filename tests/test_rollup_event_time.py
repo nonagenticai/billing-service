@@ -16,9 +16,10 @@ wire field into it; ``rollup_engine`` resolves ``coalesce(event_ts, created_at)`
 WHAT EACH TEST HERE PINS, AND HOW IT FAILS ON THE OLD CODE
 ----------------------------------------------------------
 ``test_a_midnight_crossing_event_bills_on_its_own_day`` is THE KILLING TEST: an
-event emitted 2026-08-31T23:59:50Z and ingested 2026-09-01T00:00:05Z must roll
-into the AUGUST bucket. On pre-0028 code the bucket is cast from ``created_at``,
-so August gets nothing and September gets the charge — the wrong month's invoice.
+event emitted at 23:59:50 on a month's last day and ingested 15 seconds later,
+in the next month, must roll into the EMITTED month's bucket. On pre-0028 code
+the bucket is cast from ``created_at``, so the emitted month gets nothing and the
+next gets the charge — the wrong month's invoice.
 
 The rest are controls in the directions this change could silently go wrong:
 
@@ -36,7 +37,7 @@ The rest are controls in the directions this change could silently go wrong:
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 
 import pytest
@@ -54,13 +55,30 @@ from services.rollup_engine import cost_event_time, rollup_daily
 from tests._aggregator_helpers import _make_cost
 from tests.conftest import T
 
-# The measured production shape: emitted at 23:59:50 on the last day of August,
-# persisted 15 seconds later — i.e. in September, and therefore (pre-0028) on
-# September's invoice.
-EMITTED_AT = datetime(2026, 8, 31, 23, 59, 50, tzinfo=UTC)
-INGESTED_AT = datetime(2026, 9, 1, 0, 0, 5, tzinfo=UTC)
-AUGUST_DAY = date(2026, 8, 31)
-SEPTEMBER_DAY = date(2026, 9, 1)
+# The measured production shape: emitted at 23:59:50 on a month's last day,
+# persisted 15 seconds later — i.e. in the next month, and therefore (pre-0028)
+# on the wrong invoice.
+#
+# ⛔ DERIVED FROM TODAY, NOT FROZEN. ``cost_flusher`` parses the wire time
+# against ``MAX_EVENT_TS_BACKDATE_DAYS`` (90) before the real clock; a frozen
+# 2026-08-31 crossed that line on 2026-11-30 and failed these tests on code that
+# had not changed (it surfaced as a red Dependabot PR, #10, which was only the
+# messenger). The last fully-elapsed month boundary is always 31–62 days old —
+# inside the window — and both days it names are complete, so the rollups below
+# stay deterministic.
+_THIS_MONTH = datetime.now(UTC).date().replace(day=1)
+# The boundary one month back, so BOTH named days are complete even when this
+# runs on the 1st. The pair is 15 seconds apart, as production is.
+_INGEST_MONTH = (_THIS_MONTH - timedelta(days=1)).replace(day=1)
+EMITTED_AT = datetime.combine(_INGEST_MONTH - timedelta(days=1), time(23, 59, 50), tzinfo=UTC)
+INGESTED_AT = datetime.combine(_INGEST_MONTH, time(0, 0, 5), tzinfo=UTC)
+EMITTED_DAY = EMITTED_AT.date()
+INGESTED_DAY = INGESTED_AT.date()
+
+# The parser tests hand ``received_at`` in explicitly, so their instants cannot
+# age out of any window; these stay fixed on purpose.
+PARSER_RECEIVED_AT = datetime(2026, 9, 1, 0, 0, 5, tzinfo=UTC)
+PARSER_EVENT_AT = datetime(2026, 8, 31, 23, 59, 50, tzinfo=UTC)
 
 
 async def _force_created_at(session_factory, tenant_id: str, when: datetime) -> None:
@@ -117,13 +135,14 @@ def _fallback_counter(service_key: str) -> float:
 
 @pytest.mark.unit
 async def test_a_midnight_crossing_event_bills_on_its_own_day(db_session_factory):
-    """Emitted 2026-08-31T23:59:50Z, ingested 2026-09-01T00:00:05Z → AUGUST.
+    """Emitted at 23:59:50 on the active month's last day → that month.
 
     ⛔ FAILS ON UNMODIFIED CODE, and in the expensive direction: the pre-0028
-    bucket is cast from ``created_at``, so August's rollup finds nothing at all
-    and the charge appears on September's invoice instead. Both halves are
-    asserted — the charge must be IN August and ABSENT from September — because
-    asserting only the first would also pass if the row were billed twice.
+    bucket is cast from ``created_at``, so the emitted month's rollup finds
+    nothing at all and the charge appears on the ingested month's invoice
+    instead. Both halves are asserted — the charge must be IN the emitted day
+    and ABSENT from the ingested day — because asserting only the first would
+    also pass if the row were billed twice.
     """
     tenant = T("event-time-crosser")
     buffer = [
@@ -137,8 +156,8 @@ async def test_a_midnight_crossing_event_bills_on_its_own_day(db_session_factory
     assert await flush_costs(buffer, db_session_factory, None) == 1
     await _force_created_at(db_session_factory, tenant, INGESTED_AT)
 
-    await rollup_daily(db_session_factory, AUGUST_DAY)
-    await rollup_daily(db_session_factory, SEPTEMBER_DAY)
+    await rollup_daily(db_session_factory, EMITTED_DAY)
+    await rollup_daily(db_session_factory, INGESTED_DAY)
 
     async with db_session_factory() as session:
         rows = (
@@ -147,9 +166,10 @@ async def test_a_midnight_crossing_event_bills_on_its_own_day(db_session_factory
             .all()
         )
 
-    assert [r.bucket_date for r in rows] == [AUGUST_DAY], (
-        "the charge must be billed on the UTC day it was EMITTED (2026-08-31), not "
-        f"the day it was ingested (2026-09-01); got {[r.bucket_date for r in rows]}"
+    assert [r.bucket_date for r in rows] == [EMITTED_DAY], (
+        "the charge must be billed on the UTC day it was EMITTED "
+        f"({EMITTED_DAY}), not the day it was ingested ({INGESTED_DAY}); got "
+        f"{[r.bucket_date for r in rows]}"
     )
     assert rows[0].request_count == 1
 
@@ -168,7 +188,7 @@ async def test_the_crossing_event_is_not_billed_twice(db_session_factory):
     assert await flush_costs(buffer, db_session_factory, None) == 1
     await _force_created_at(db_session_factory, tenant, INGESTED_AT)
 
-    for day in (AUGUST_DAY, SEPTEMBER_DAY):
+    for day in (EMITTED_DAY, INGESTED_DAY):
         await rollup_daily(db_session_factory, day)
 
     async with db_session_factory() as session:
@@ -323,7 +343,12 @@ async def test_a_same_day_event_buckets_exactly_as_before(db_session_factory):
     the boundary case while moving every ordinary row.
     """
     tenant = T("event-time-same-day")
-    emitted = datetime(2026, 8, 20, 12, 0, 0, tzinfo=UTC)
+    # Derived, for the same reason as EMITTED_AT above: a frozen date ages out of
+    # the flusher's 90-day window and makes this control pass on the created_at
+    # fallback instead of on the event time it exists to pin.
+    emitted = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(
+        days=1
+    )
     buffer = [
         _make_cost(tenant_id=tenant, cost_usd="0.0300", timestamp=emitted.isoformat()),
     ]
@@ -338,7 +363,7 @@ async def test_a_same_day_event_buckets_exactly_as_before(db_session_factory):
             .scalars()
             .all()
         )
-    assert [r.bucket_date for r in rows] == [date(2026, 8, 20)]
+    assert [r.bucket_date for r in rows] == [emitted.date()]
     assert rows[0].request_count == 1
 
 
@@ -408,17 +433,17 @@ def test_the_resolved_expression_is_one_shared_object() -> None:
 async def test_coverage_is_proven_by_the_resolved_event_time(db_session_factory):
     """A bucket whose day has no source rows is cleared only if history covers it.
 
-    With only a single late-ingested August event in the table, re-rolling
-    September must still clear a stale September bucket: the resolved event time
-    (2026-08-31) precedes September's end, so history demonstrably reaches back
-    through that day and an empty result is a real measurement, not a truncation.
+    With only a single late-ingested event in the table, re-rolling the ingested
+    day must still clear a stale bucket there: the resolved event time precedes
+    that day, so history demonstrably reaches back through it and an empty
+    result is a real measurement, not a truncation.
     """
     tenant = T("event-time-coverage")
     buffer = [_make_cost(tenant_id=tenant, timestamp=EMITTED_AT.isoformat())]
     assert await flush_costs(buffer, db_session_factory, None) == 1
     await _force_created_at(db_session_factory, tenant, INGESTED_AT)
 
-    # A stale September bucket, as a pre-0028 rollup would have written it.
+    # A stale ingested-day bucket, as a pre-0028 rollup would have written it.
     async with db_session_factory() as session:
         session.add(
             CostDaily(
@@ -428,7 +453,7 @@ async def test_coverage_is_proven_by_the_resolved_event_time(db_session_factory)
                 subject_id=uuid.UUID(int=0),
                 service_key="inference-router",  # pragma: allowlist secret
                 provider="claude",
-                bucket_date=SEPTEMBER_DAY,
+                bucket_date=INGESTED_DAY,
                 total_input_tokens=1000,
                 total_output_tokens=200,
                 total_cost_usd=Decimal("0.0165"),
@@ -437,7 +462,7 @@ async def test_coverage_is_proven_by_the_resolved_event_time(db_session_factory)
         )
         await session.commit()
 
-    await rollup_daily(db_session_factory, SEPTEMBER_DAY)
+    await rollup_daily(db_session_factory, INGESTED_DAY)
 
     async with db_session_factory() as session:
         september = (
@@ -445,7 +470,7 @@ async def test_coverage_is_proven_by_the_resolved_event_time(db_session_factory)
                 await session.execute(
                     select(CostDaily).where(
                         CostDaily.tenant_id == tenant,
-                        CostDaily.bucket_date == SEPTEMBER_DAY,
+                        CostDaily.bucket_date == INGESTED_DAY,
                     )
                 )
             )
@@ -453,9 +478,9 @@ async def test_coverage_is_proven_by_the_resolved_event_time(db_session_factory)
             .all()
         )
     assert september == [], (
-        "the stale September bucket must be cleared: the event belongs to August "
-        "and the coverage gate, resolved the same way, proves history covers "
-        "September"
+        "the stale ingested-day bucket must be cleared: the event belongs to the "
+        "emitted day and the coverage gate, resolved the same way, proves history "
+        "covers the ingested day"
     )
 
 
@@ -467,14 +492,20 @@ async def test_coverage_is_proven_by_the_resolved_event_time(db_session_factory)
 class TestParseEventTs:
     """Every refusal is a deliberate answer, not a gap."""
 
-    RECEIVED = datetime(2026, 9, 1, 0, 0, 5, tzinfo=UTC)
+    RECEIVED = PARSER_RECEIVED_AT
 
     @pytest.mark.unit
     def test_an_iso_string_with_an_offset_is_accepted_and_normalised(self) -> None:
-        assert parse_event_ts("2026-08-31T23:59:50+00:00", received_at=self.RECEIVED) == EMITTED_AT
-        assert parse_event_ts("2026-08-31T23:59:50Z", received_at=self.RECEIVED) == EMITTED_AT
+        assert (
+            parse_event_ts("2026-08-31T23:59:50+00:00", received_at=self.RECEIVED)
+            == PARSER_EVENT_AT
+        )
+        assert parse_event_ts("2026-08-31T23:59:50Z", received_at=self.RECEIVED) == PARSER_EVENT_AT
         # A non-UTC offset is honoured and normalised, not assumed to be UTC.
-        assert parse_event_ts("2026-09-01T01:59:50+02:00", received_at=self.RECEIVED) == EMITTED_AT
+        assert (
+            parse_event_ts("2026-09-01T01:59:50+02:00", received_at=self.RECEIVED)
+            == PARSER_EVENT_AT
+        )
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
