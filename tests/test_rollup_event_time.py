@@ -66,9 +66,11 @@ from tests.conftest import T
 # messenger). The last fully-elapsed month boundary is always 31–62 days old —
 # inside the window — and both days it names are complete, so the rollups below
 # stay deterministic.
-_INGEST_MONTH = datetime.now(UTC).date().replace(day=1)
-_ACTIVE_MONTH = (_INGEST_MONTH - timedelta(days=1)).replace(day=1)
-EMITTED_AT = datetime.combine(_ACTIVE_MONTH - timedelta(days=1), time(23, 59, 50), tzinfo=UTC)
+_THIS_MONTH = datetime.now(UTC).date().replace(day=1)
+# The boundary one month back, so BOTH named days are complete even when this
+# runs on the 1st. The pair is 15 seconds apart, as production is.
+_INGEST_MONTH = (_THIS_MONTH - timedelta(days=1)).replace(day=1)
+EMITTED_AT = datetime.combine(_INGEST_MONTH - timedelta(days=1), time(23, 59, 50), tzinfo=UTC)
 INGESTED_AT = datetime.combine(_INGEST_MONTH, time(0, 0, 5), tzinfo=UTC)
 EMITTED_DAY = EMITTED_AT.date()
 INGESTED_DAY = INGESTED_AT.date()
@@ -490,7 +492,7 @@ async def test_coverage_is_proven_by_the_resolved_event_time(db_session_factory)
 class TestParseEventTs:
     """Every refusal is a deliberate answer, not a gap."""
 
-    RECEIVED = datetime(2026, 9, 1, 0, 0, 5, tzinfo=UTC)
+    RECEIVED = PARSER_RECEIVED_AT
 
     @pytest.mark.unit
     def test_an_iso_string_with_an_offset_is_accepted_and_normalised(self) -> None:
