@@ -420,6 +420,9 @@ USAGE_BREAKDOWN_READER_CLIENTS: frozenset[str] = frozenset(
     {
         # raisemytickets analytics_app /ai-usage (SERVICE_ACTOR_ID 105f8bfa-...).
         "analytics-app-service-account",
+        # portal-bff (secure-apps client provisioner) — portal Usage tab reads
+        # this tenant's usage breakdown via X-Tenant-Id.
+        "portal-bff-provisioner",
     }
 )
 
@@ -431,6 +434,52 @@ def _allowlisted_usage_reader(payload: dict) -> str | None:
     if payload.get("preferred_username") != f"service-account-{azp}":
         return None
     return azp
+
+
+#: Service accounts that may read ``GET /api/admin/usage/system`` WITHOUT holding
+#: ``license-admin``. Least privilege: the portal-bff Usage tab needs the
+#: cross-tenant cost aggregate, and nothing else. Matching rule is the same as
+#: :data:`USAGE_BREAKDOWN_READER_CLIENTS`: verified ``azp`` AND the Keycloak SA
+#: username ``service-account-<azp>`` (only a ``client_credentials`` grant for
+#: that client carries it).
+USAGE_ADMIN_READER_CLIENTS: frozenset[str] = frozenset(
+    {
+        # portal-bff (secure-apps client provisioner) — portal Usage tab.
+        "portal-bff-provisioner",
+    }
+)
+
+
+async def require_usage_admin_reader(request: Request) -> dict:
+    """A verified secure-apps JWT with ``license-admin`` OR an allow-listed SA.
+
+    Applied to ``GET /api/admin/usage/system`` ONLY. Accepts a realm role
+    ``license-admin`` (the same check as :func:`require_admin`) or an
+    allow-listed service account (:data:`USAGE_ADMIN_READER_CLIENTS`, verified
+    by ``azp`` plus ``preferred_username == service-account-<azp>``). Every
+    other admin route keeps :func:`require_admin` / :func:`require_pricing_admin`
+    unchanged.
+    """
+    payload = await _decode_bearer_token(request)
+    roles = set((payload.get("realm_access") or {}).get("roles") or [])
+    if "license-admin" in roles:
+        _stash_actor(request, sub=payload.get("sub"), role="license-admin")
+        return payload
+    azp = payload.get("azp") or payload.get("client_id")
+    if (
+        isinstance(azp, str)
+        and azp in USAGE_ADMIN_READER_CLIENTS
+        and payload.get("preferred_username") == f"service-account-{azp}"
+    ):
+        _stash_actor(request, sub=payload.get("sub"), role=f"usage-admin-reader:{azp}")
+        return payload
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "reason": "usage_admin_reader_required",
+            "message": "Requires license-admin or an allow-listed usage reader service account",
+        },
+    )
 
 
 async def require_usage_breakdown_reader(request: Request) -> dict:

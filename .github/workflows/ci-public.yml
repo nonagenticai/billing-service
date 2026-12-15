@@ -129,7 +129,15 @@ jobs:
         run: |
           set -euo pipefail
           uv export --frozen --all-extras --no-emit-project -o "$RUNNER_TEMP/requirements.txt"
-          uvx --from pip-audit pip-audit -r "$RUNNER_TEMP/requirements.txt"
+          # .pip-audit-ignore holds one vulnerability ID per line (ID  # package date
+          # (reason)). Only IDs with no fixed upstream release belong there.
+          ignore_args=()
+          if [ -f .pip-audit-ignore ]; then
+            while read -r id; do
+              [ -n "$id" ] && ignore_args+=(--ignore-vuln "$id")
+            done < <(awk '!/^[[:space:]]*#/ && NF {print $1}' .pip-audit-ignore)
+          fi
+          uvx --from pip-audit pip-audit -r "$RUNNER_TEMP/requirements.txt" "${ignore_args[@]}"
 
   # Build (and on main, publish) the image. OFF by default: enable per repo with the
   # repository variable `PUBLISH_IMAGE=true`.

@@ -1,6 +1,8 @@
 """Super-admin endpoints — system-wide aggregates that deliberately cross tenants.
 
-Gated by ``require_admin`` (Keycloak ``license-admin`` role). Non-admin
+Gated by ``require_admin`` (Keycloak ``license-admin`` role), except
+``GET /api/admin/usage/system`` which uses ``require_usage_admin_reader``
+(``license-admin`` OR the allow-listed portal-bff service account). Non-admin
 callers receive 403. Distinct from ``/api/usage/*`` which scopes to a single
 tenant or subject.
 """
@@ -9,7 +11,7 @@ import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from auth_deps import require_admin, require_pricing_admin
+from auth_deps import require_admin, require_pricing_admin, require_usage_admin_reader
 from db import get_session, get_session_factory
 from models.domain import (
     DlqDiscardRequest,
@@ -58,7 +60,7 @@ async def admin_usage_system(
         ),
     ),
     session: AsyncSession = Depends(get_session),
-    _admin: dict = Depends(require_admin),
+    _admin: dict = Depends(require_usage_admin_reader),
 ) -> dict:
     """Aggregate usage + cost across all tenants.
 

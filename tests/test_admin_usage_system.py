@@ -11,13 +11,16 @@ auth.verify_admin_token when AUTH is enabled in production.
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+import auth_deps
 from models.db import NULL_LICENSE_ID, CostDaily, MeteringDaily, TenantAccessCharge, TenantConfig
 from services.admin_aggregate import resolve_window, system_usage
 from services.billing import apply_markup, generate_billing, get_markup_pct_map
@@ -648,3 +651,88 @@ class TestMarkupPctBaseAgreesWithBilled:
         eff = Decimal(row["effective_incurred_cost_usd"])
         billed = Decimal(row["billed_cost_usd"])
         assert eff * (Decimal(1) + Decimal(str(row["markup_pct"])) / 100) == billed
+
+
+PORTAL_BFF_AZP = "portal-bff-provisioner"
+PORTAL_BFF_CLAIMS = {
+    "azp": PORTAL_BFF_AZP,
+    "preferred_username": f"service-account-{PORTAL_BFF_AZP}",
+}
+BEARER = {"Authorization": "Bearer fake"}
+
+
+def _token(monkeypatch, roles: list[str] | None = None, **claims) -> None:
+    import auth
+
+    payload = {"sub": "test-sa", "realm_access": {"roles": list(roles or [])}, **claims}
+
+    async def _fake_decode(_request):
+        return payload
+
+    monkeypatch.setattr(auth, "DASHBOARD_AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "_decode_bearer_token", _fake_decode)
+    monkeypatch.setattr(auth_deps, "_decode_bearer_token", _fake_decode)
+
+
+class TestAdminUsageSystemReaderGate:
+    """GET /api/admin/usage/system accepts license-admin OR portal-bff-provisioner."""
+
+    @pytest.mark.unit
+    async def test_portal_bff_provisioner_is_accepted(self, app_client, monkeypatch):
+        _token(monkeypatch, ["default-roles-secure-apps"], **PORTAL_BFF_CLAIMS)
+        resp = app_client.get("/api/admin/usage/system?window=today", headers=BEARER)
+        assert resp.status_code == 200, resp.text
+
+    @pytest.mark.unit
+    async def test_license_admin_is_accepted(self, app_client, monkeypatch):
+        _token(monkeypatch, ["license-admin"], sub="admin-user")
+        resp = app_client.get("/api/admin/usage/system?window=today", headers=BEARER)
+        assert resp.status_code == 200, resp.text
+
+    @pytest.mark.unit
+    async def test_non_allowlisted_client_is_refused(self, app_client, monkeypatch):
+        _token(
+            monkeypatch,
+            ["default-roles-secure-apps"],
+            azp="some-other-client",
+            preferred_username="service-account-some-other-client",
+        )
+        resp = app_client.get("/api/admin/usage/system?window=today", headers=BEARER)
+        assert resp.status_code == 403, resp.text
+
+    @pytest.mark.unit
+    async def test_portal_bff_human_user_is_refused(self, app_client, monkeypatch):
+        _token(
+            monkeypatch,
+            ["default-roles-secure-apps"],
+            azp=PORTAL_BFF_AZP,
+            preferred_username="alice@example.com",
+        )
+        resp = app_client.get("/api/admin/usage/system?window=today", headers=BEARER)
+        assert resp.status_code == 403, resp.text
+
+    @pytest.mark.unit
+    async def test_portal_bff_provisioner_refused_on_other_admin_routes(
+        self, app_client, monkeypatch
+    ):
+        _token(monkeypatch, ["default-roles-secure-apps"], **PORTAL_BFF_CLAIMS)
+        resp = app_client.get("/api/admin/dlq/inspect", headers=BEARER)
+        assert resp.status_code == 403, resp.text
+
+    @pytest.mark.unit
+    async def test_require_admin_still_rejects_portal_bff_provisioner(self, monkeypatch):
+        from starlette.requests import Request
+
+        _token(monkeypatch, ["default-roles-secure-apps"], **PORTAL_BFF_CLAIMS)
+        request = Request({"type": "http", "headers": [(b"authorization", b"Bearer fake")]})
+        with pytest.raises(HTTPException) as exc:
+            await auth_deps.require_admin(request)
+        assert exc.value.status_code == 403
+
+    @pytest.mark.unit
+    async def test_usage_admin_reader_gate_is_wired_only_to_usage_system(self):
+        import routers.admin as admin_router
+
+        src = inspect.getsource(admin_router)
+        assert src.count("Depends(require_usage_admin_reader)") == 1
+        assert src.count("Depends(require_admin)") == 1
