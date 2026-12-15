@@ -1,3 +1,7 @@
 # Each line is one vulnerability ID to skip during pip-audit.
 # Format: ID  # package date (reason)
 # Add only when no fix version exists upstream. Re-evaluate periodically.
+PYSEC-2026-4403  # orjson 2026-12-15 (3.13.0; no fixed PyPI release — latest is 3.13.0)
+PYSEC-2026-4404  # orjson 2026-12-15 (3.13.0; no fixed PyPI release — latest is 3.13.0)
+PYSEC-2026-4405  # orjson 2026-12-15 (3.13.0; no fixed PyPI release — latest is 3.13.0)
+PYSEC-2026-4406  # orjson 2026-12-15 (3.13.0; no fixed PyPI release — latest is 3.13.0)
