@@ -370,6 +370,11 @@ class TestAuthz:
 
 READER_AZP = "analytics-app-service-account"
 READER_CLAIMS = {"azp": READER_AZP, "preferred_username": f"service-account-{READER_AZP}"}
+PORTAL_BFF_AZP = "portal-bff-provisioner"
+PORTAL_BFF_CLAIMS = {
+    "azp": PORTAL_BFF_AZP,
+    "preferred_username": f"service-account-{PORTAL_BFF_AZP}",
+}
 
 
 @pytest.mark.integration
@@ -385,6 +390,27 @@ class TestAllowlistedReader:
         data = r.json()["data"]
         assert data["tenant_id"] == TENANT_A
         assert Decimal(data["totals"]["cost_usd"]) == Decimal("31")
+
+    async def test_portal_bff_provisioner_reads_its_pinned_tenant(
+        self, app_client, db_session_factory, monkeypatch
+    ):
+        """The portal-bff service account is allow-listed for /api/usage/breakdown."""
+        await _seed_rollup(db_session_factory)
+        _token(monkeypatch, ["default-roles-secure-apps"], **PORTAL_BFF_CLAIMS)
+        r = app_client.get(PATH, headers={**BEARER, "X-Tenant-Id": TENANT_A})
+        assert r.status_code == 200, r.text
+        data = r.json()["data"]
+        assert data["tenant_id"] == TENANT_A
+        assert Decimal(data["totals"]["cost_usd"]) == Decimal("31")
+
+    async def test_portal_bff_provisioner_without_x_tenant_id_is_refused(
+        self, app_client, db_session_factory, monkeypatch
+    ):
+        """Allow-listed portal-bff must still pin X-Tenant-Id."""
+        await _seed_rollup(db_session_factory)
+        _token(monkeypatch, ["default-roles-secure-apps"], **PORTAL_BFF_CLAIMS)
+        r = app_client.get(PATH, params={"tenant_id": TENANT_B}, headers=BEARER)
+        assert r.status_code == 403, r.text
 
     async def test_cannot_read_another_tenant(self, app_client, db_session_factory, monkeypatch):
         await _seed_rollup(db_session_factory)
@@ -410,6 +436,8 @@ class TestAllowlistedReader:
             # A HUMAN who logged in through the allow-listed client: azp matches, user does not.
             {"azp": READER_AZP, "preferred_username": "alice@example.com"},
             {"preferred_username": f"service-account-{READER_AZP}"},
+            # portal-bff-provisioner is allow-listed ONLY as its service-account user.
+            {"azp": PORTAL_BFF_AZP, "preferred_username": "alice@example.com"},
         ],
     )
     async def test_a_non_allowlisted_or_human_token_is_refused(
