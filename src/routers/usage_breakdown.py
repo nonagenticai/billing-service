@@ -1,4 +1,4 @@
-"""``/api/usage/breakdown`` -- usage per project × member × funding × app × provider × model.
+"""``/api/usage/breakdown`` -- usage per project × member × funding × app × licence × provider × requested/served model.
 
 Reads ``billing_cost_usage_daily`` (alembic 0053), the one rollup that carries
 project AND actor AND funding together. Owner decision D2 (2026-10-07).
@@ -41,7 +41,13 @@ from auth_deps import (
     resolve_tenant_or_400,
 )
 from db import get_session
-from models.db import NULL_ACTOR_ID, NULL_APP_ID, NULL_PROJECT_ID, CostUsageDaily
+from models.db import (
+    NULL_ACTOR_ID,
+    NULL_APP_ID,
+    NULL_LICENSE_ID,
+    NULL_PROJECT_ID,
+    CostUsageDaily,
+)
 from models.db.app_registry import AppRegistry
 from models.domain import (
     Envelope,
@@ -62,14 +68,17 @@ DIMENSIONS: dict[str, Any] = {
     "actor": CostUsageDaily.actor_id,
     "funding": CostUsageDaily.funding,
     "app": CostUsageDaily.app_id,
+    "license": CostUsageDaily.license_id,
     "provider": CostUsageDaily.provider,
     "model": CostUsageDaily.served_model,
+    "requested_model": CostUsageDaily.requested_model,
     "day": CostUsageDaily.bucket_date,
 }
 _SENTINELS = {
     "project": NULL_PROJECT_ID,
     "actor": NULL_ACTOR_ID,
     "app": NULL_APP_ID,
+    "license": NULL_LICENSE_ID,
 }
 #: Accepted as a project_id / actor_id / app filter value: "the unattributed bucket".
 _NONE_TOKEN = "none"
@@ -163,8 +172,10 @@ async def _breakdown(
     actor_ids: list[uuid.UUID],
     funding: str | None,
     app: str | None,
+    license_id: str | None,
     provider: str | None,
     model: str | None,
+    requested_model: str | None,
 ) -> tuple[UsageBreakdownTotals, list[UsageBreakdownRow], bool]:
     # ⛔ The tenant predicate is FIRST and unconditional: every read is one tenant.
     filters: list[ColumnElement[bool]] = [
@@ -184,10 +195,16 @@ async def _breakdown(
         # An empty resolution (only unregistered keys) is an IN () that matches
         # nothing -- never a dropped filter, which would widen the read to all apps.
         filters.append(CostUsageDaily.app_id.in_(await _app_filter(session, app)))
+    if _csv(license_id):
+        filters.append(
+            CostUsageDaily.license_id.in_(_uuid_filter("license", license_id, NULL_LICENSE_ID))
+        )
     if _csv(provider):
         filters.append(CostUsageDaily.provider.in_(_csv(provider)))
     if _csv(model):
         filters.append(CostUsageDaily.served_model.in_(_csv(model)))
+    if _csv(requested_model):
+        filters.append(CostUsageDaily.requested_model.in_(_csv(requested_model)))
 
     metrics = (
         func.coalesce(func.sum(CostUsageDaily.event_count), 0).label("events"),
@@ -266,19 +283,25 @@ async def usage_cross_breakdown(
     to_date: date | None = Query(default=None, alias="to"),
     group_by: str | None = Query(
         default=None,
-        description="CSV of project,actor,funding,app,provider,model,day. "
-        "Default project,actor,funding.",
+        description="CSV of project,actor,funding,app,license,provider,model,"
+        "requested_model,day. Default project,actor,funding.",
     ),
     project_id: str | None = Query(default=None, description="CSV of uuids, or 'none'."),
     actor_id: str | None = Query(default=None, description="CSV of uuids, or 'none'."),
     funding: str | None = Query(default=None, description="CSV of funding values."),
     app: str | None = Query(default=None, description="CSV of app keys / app uuids, or 'none'."),
+    license_id: str | None = Query(
+        default=None, alias="license", description="CSV of licence uuids, or 'none'."
+    ),
     provider: str | None = Query(default=None, description="CSV of providers."),
     model: str | None = Query(default=None, description="CSV of served models."),
+    requested_model: str | None = Query(
+        default=None, description="CSV of caller-requested model identifiers."
+    ),
     session: AsyncSession = Depends(get_session),
     _service: dict = Depends(require_usage_breakdown_reader),
 ) -> dict:
-    """Usage + cost for ONE tenant, grouped by any of project/actor/funding/app/provider/model/day."""
+    """Usage + cost for ONE tenant, grouped by any of project/actor/funding/app/license/provider/model/requested_model/day."""
     header_tenant = request.headers.get("x-tenant-id") or ""
     raw_tenant = tenant_id or header_tenant
     if not raw_tenant:
@@ -298,8 +321,10 @@ async def usage_cross_breakdown(
         actor_ids=_uuid_filter("actor_id", actor_id, NULL_ACTOR_ID),
         funding=funding,
         app=app,
+        license_id=license_id,
         provider=provider,
         model=model,
+        requested_model=requested_model,
     )
     return envelope(
         UsageCrossBreakdownResponse(
@@ -327,13 +352,20 @@ async def usage_cross_breakdown_me(
     to_date: date | None = Query(default=None, alias="to"),
     group_by: str | None = Query(
         default=None,
-        description="CSV of project,funding,app,provider,model,day. Default project,funding.",
+        description="CSV of project,funding,app,license,provider,model,requested_model,day. "
+        "Default project,funding.",
     ),
     project_id: str | None = Query(default=None),
     funding: str | None = Query(default=None),
     app: str | None = Query(default=None),
+    license_id: str | None = Query(
+        default=None, alias="license", description="CSV of licence uuids, or 'none'."
+    ),
     provider: str | None = Query(default=None),
     model: str | None = Query(default=None),
+    requested_model: str | None = Query(
+        default=None, description="CSV of caller-requested model identifiers."
+    ),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     """The CALLER's own usage (X-Actor-Id) in the active tenant (X-Tenant-Id)."""
@@ -359,8 +391,10 @@ async def usage_cross_breakdown_me(
         actor_ids=[actor],
         funding=funding,
         app=app,
+        license_id=license_id,
         provider=provider,
         model=model,
+        requested_model=requested_model,
     )
     return envelope(
         UsageCrossBreakdownResponse(

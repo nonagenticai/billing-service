@@ -59,12 +59,12 @@ fields and their semantics:
 | `license_id`                   | yes      | string | UUID of the active license. From `X-License-Id` header.              |
 | `subject_id`                   | yes      | string | ⛔ **WHO PAYS: the licences-service Subject UUID of the licence holder — NOT the Keycloak `sub`.** (Corrected 2026-09-17: this row said "Keycloak `sub`", which contradicts `CostEvent.subject_id` in `src/models/db/events.py`; an emitter that followed it wrote subs into a Subject-UUID column.) Empty for service-to-service calls with no licence. |
 | `actor_id`                     | no       | string | **WHO ACTED: the verified Keycloak `sub` of the person who initiated the work.** Distinct from `subject_id` — a service licence can pay for a human's call. Empty for platform/system work, where no person acted. Rolled up separately; never defaulted. |
-| `app_id`                       | yes      | string | UUID of the app the user is in. From `X-App-Id` header.              |
+| `app_id`                       | yes      | string | Caller app UUID or registry app KEY (`X-App-Id`, e.g. `workers`, `core-app`). Billing resolves keys through `app_registry`; empty lets billing derive the app from the licence. |
 | `service_key`                  | yes      | string | Short stable id of your service, e.g. `w2v-tts`, `fr-agent`.         |
 | `cost_source`                  | yes      | string | `inference-router` \| `worker-management` \| `w2v-<svc>` \| ...      |
 | `provider`                     | yes      | string | External provider name (`openai`, `anthropic`, `elevenlabs`) or local infra (`vllm`, `mflux`). |
-| `model`                        | yes      | string | Provider's model id (`gpt-4o-mini`, `claude-sonnet-4-...`, `tts-1`). |
-| `served_model`                 | no       | string | If you aliased the model (e.g. `deepseek-v4-flash → deepseek-chat`), put the resolved id here. Defaults to `model`. |
+| `model`                        | yes      | string | Caller-facing model identifier/alias (`local-llm`, `medium`, `small`, `large`, or your provider model id). |
+| `served_model`                 | no       | string | Actual model that served the attempt (e.g. `deepseek-v4-flash`, `local-llm`). Absent key defaults to `model` for legacy emitters; an explicit empty value (a failed attempt) stays empty and rolls up as `__unknown__`. |
 | `input_tokens`                 | yes      | int    | For non-text workloads, use the natural unit (audio seconds, image megapixels) cast to int. Document the unit in `usage_extra`. |
 | `output_tokens`                | yes      | int    | Same.                                                                |
 | `cache_creation_input_tokens`  | no       | int    | Anthropic prompt-cache write. Default 0.                             |

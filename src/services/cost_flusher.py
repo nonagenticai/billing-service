@@ -914,7 +914,11 @@ async def flush_costs(
             provider=provider,
         ).inc(input_tokens + output_tokens + cache_creation + cache_read)
         legacy_model = c.get("model")
-        served_model = c.get("served_model") or legacy_model
+        # An explicit `served_model` key is authoritative even when empty: inference-router
+        # sends it on every attempt, and an empty value on a failed attempt means "nothing
+        # served this attempt", not "fall back to the requested identifier". Legacy emitters
+        # that omit the key entirely still fall back to their legacy `model` value.
+        served_model = (c.get("served_model") or None) if "served_model" in c else legacy_model
         # End-to-end correlation key. Optional on the wire — older producers
         # may not emit it yet. _parse_uuid returns None on missing/invalid.
         correlation_id = _parse_uuid(c.get("correlation_id", ""))

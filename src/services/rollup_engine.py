@@ -1111,15 +1111,18 @@ async def rollup_daily(
             )
         _capp = func.coalesce(CostEvent.app_id, NULL_APP_ID)
         _cfund = func.coalesce(CostEvent.funding, FUNDING_UNKNOWN)
+        _creq = func.coalesce(CostEvent.model, "__unknown__")
         usage_rows = (
             await session.execute(
                 select(
                     CostEvent.tenant_id,
+                    _clic.label("license_id"),
                     _cproj.label("project_id"),
                     _cactor.label("actor_id"),
                     _capp.label("app_id"),
                     _cfund.label("funding"),
                     CostEvent.provider,
+                    _creq.label("requested_model"),
                     _served.label("served_model"),
                     func.count().label("cnt"),
                     func.coalesce(func.sum(CostEvent.input_tokens), 0).label("inp"),
@@ -1133,11 +1136,13 @@ async def rollup_daily(
                 )
                 .group_by(
                     CostEvent.tenant_id,
+                    _clic,
                     _cproj,
                     _cactor,
                     _capp,
                     _cfund,
                     CostEvent.provider,
+                    _creq,
                     _served,
                 )
             )
@@ -1150,11 +1155,13 @@ async def rollup_daily(
                             "id": uuid.uuid4(),
                             "bucket_date": target_date,
                             "tenant_id": u.tenant_id,
+                            "license_id": u.license_id,
                             "project_id": u.project_id,
                             "actor_id": u.actor_id,
                             "app_id": u.app_id,
                             "funding": u.funding,
                             "provider": u.provider,
+                            "requested_model": u.requested_model,
                             "served_model": u.served_model,
                             "event_count": u.cnt,
                             "total_input_tokens": u.inp,

@@ -729,6 +729,14 @@ ADDITIVE_MIGRATIONS: tuple[str, ...] = (
     "app_id, funding, provider, served_model))",
     "CREATE INDEX IF NOT EXISTS ix_cost_usage_daily_tenant_date "
     "ON billing_cost_usage_daily (tenant_id, bucket_date)",
+    # --- billing_cost_usage_daily requested_model + license_id (alembic 0057) ---
+    # The rollup INSERT names both columns; a pod booting before the migration has run must
+    # still be able to write the cross rollup. The unique-constraint replacement lives in the
+    # migration only (ADDITIVE_MIGRATIONS never drops/re-adds an object on every boot).
+    "ALTER TABLE billing_cost_usage_daily ADD COLUMN IF NOT EXISTS "
+    "requested_model VARCHAR(128) NOT NULL DEFAULT '__unknown__'",
+    "ALTER TABLE billing_cost_usage_daily ADD COLUMN IF NOT EXISTS "
+    "license_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'::uuid",
     # --- tenant_credit_ledger + billing_invoices.prepaid_credit_applied_usd
     # (alembic 0055). Prepaid credit: close_period writes the invoice column
     # and the ledger's drawdown row, so both must exist before the migration

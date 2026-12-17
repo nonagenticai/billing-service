@@ -53,7 +53,7 @@ from models.db.budgets import TokenBudget, TokenUsage
 from models.db.config import MarkupRule
 from models.db.events import CostEvent, MeteringEvent
 from models.db.quota import RequestQuotaConfig
-from models.db.rollups import CostDaily, CostUsageDaily
+from models.db.rollups import CostDaily
 from tests.conftest import throwaway_db_name
 
 
@@ -211,17 +211,19 @@ def _seed_tenant(s: Session, tenant: str, *, full: bool) -> None:
             total_tokens=7,
         )
     )
+    # Raw SQL naming only the columns at 0053: the ORM now carries the later 0057
+    # requested_model/license_id columns, and an ORM insert would name columns that do not
+    # exist at the seed revision.
     s.execute(
-        sa.insert(_table(CostUsageDaily)).values(
-            bucket_date=_DAY,
-            tenant_id=tenant,
-            actor_id=user,
-            funding="platform_external",
-            provider="p",
-            served_model="m",
-            event_count=1,
-            total_cost_usd=Decimal("0.5"),
-        )
+        sa.text(
+            "INSERT INTO billing_cost_usage_daily (id, bucket_date, tenant_id, project_id, "
+            "actor_id, app_id, funding, provider, served_model, event_count, total_input_tokens, "
+            "total_output_tokens, total_cost_usd) VALUES (gen_random_uuid(), :day, "
+            "CAST(:tenant AS uuid), '00000000-0000-0000-0000-000000000004'::uuid, "
+            "CAST(:actor AS uuid), '00000000-0000-0000-0000-000000000001'::uuid, "
+            "'platform_external', 'p', 'm', 1, 0, 0, 0.5)"
+        ),
+        {"day": _DAY, "tenant": tenant, "actor": str(user)},
     )
     _insert_audit(s, tenant, "budget.create", None)
     if not full:

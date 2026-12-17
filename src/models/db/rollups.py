@@ -506,11 +506,22 @@ class CostUsageDaily(Base):
     id: Mapped[uuid.UUID] = mapped_column(DBUUID(), primary_key=True, default=_new_uuid)
     bucket_date: Mapped[date] = mapped_column(Date, nullable=False)
     tenant_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), nullable=False)
+    license_id: Mapped[uuid.UUID] = mapped_column(
+        DBUUID(),
+        nullable=False,
+        default=NULL_LICENSE_ID,
+        server_default=text("'00000000-0000-0000-0000-000000000000'::uuid"),
+    )
     project_id: Mapped[uuid.UUID] = mapped_column(DBUUID(), nullable=False, default=NULL_PROJECT_ID)
     actor_id: Mapped[uuid.UUID] = mapped_column(DBUUID(), nullable=False, default=NULL_ACTOR_ID)
     app_id: Mapped[uuid.UUID] = mapped_column(DBUUID(), nullable=False, default=NULL_APP_ID)
     funding: Mapped[str] = mapped_column(String(32), nullable=False)
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The caller-requested model identifier (cost_events.model), kept separate from the
+    # served model so local-llm/medium and large/deepseek-v4-flash do not collapse.
+    requested_model: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="__unknown__", server_default="__unknown__"
+    )
     served_model: Mapped[str] = mapped_column(String(128), nullable=False, default="__unknown__")
     event_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -521,11 +532,13 @@ class CostUsageDaily(Base):
         UniqueConstraint(
             "bucket_date",
             "tenant_id",
+            "license_id",
             "project_id",
             "actor_id",
             "app_id",
             "funding",
             "provider",
+            "requested_model",
             "served_model",
             name="uq_cost_usage_daily",
         ),

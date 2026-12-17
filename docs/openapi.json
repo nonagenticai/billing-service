@@ -7330,7 +7330,7 @@
         "type": "object"
       },
       "UsageBreakdownRow": {
-        "description": "One group of ``/api/usage/breakdown``.\n\n``dims`` holds exactly the requested ``group_by`` dimensions. ``project`` /\n``actor`` / ``app`` are ``null`` for spend with no project / no acting person /\nno app; ``app`` is the registry app KEY when registered, else the app uuid.\n``funding`` is one of local_gpu / platform_external / tenant_byo / unknown.",
+        "description": "One group of ``/api/usage/breakdown``.\n\n``dims`` holds exactly the requested ``group_by`` dimensions. ``project`` /\n``actor`` / ``app`` / ``license`` are ``null`` for spend with no project / no\nacting person / no app / no licence; ``app`` is the registry app KEY when\nregistered, else the app uuid. ``model`` is the served model and\n``requested_model`` is the caller-facing model identifier.\n``funding`` is one of local_gpu / platform_external / tenant_byo / unknown.",
         "properties": {
           "cost_usd": {
             "title": "Cost Usd",
@@ -11778,7 +11778,7 @@
     },
     "/api/usage/breakdown": {
       "get": {
-        "description": "Usage + cost for ONE tenant, grouped by any of project/actor/funding/app/provider/model/day.",
+        "description": "Usage + cost for ONE tenant, grouped by any of project/actor/funding/app/license/provider/model/requested_model/day.",
         "operationId": "get_usage_cross_breakdown",
         "parameters": [
           {
@@ -11834,7 +11834,7 @@
             }
           },
           {
-            "description": "CSV of project,actor,funding,app,provider,model,day. Default project,actor,funding.",
+            "description": "CSV of project,actor,funding,app,license,provider,model,requested_model,day. Default project,actor,funding.",
             "in": "query",
             "name": "group_by",
             "required": false,
@@ -11847,7 +11847,7 @@
                   "type": "null"
                 }
               ],
-              "description": "CSV of project,actor,funding,app,provider,model,day. Default project,actor,funding.",
+              "description": "CSV of project,actor,funding,app,license,provider,model,requested_model,day. Default project,actor,funding.",
               "title": "Group By"
             }
           },
@@ -11924,6 +11924,24 @@
             }
           },
           {
+            "description": "CSV of licence uuids, or 'none'.",
+            "in": "query",
+            "name": "license",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "CSV of licence uuids, or 'none'.",
+              "title": "License"
+            }
+          },
+          {
             "description": "CSV of providers.",
             "in": "query",
             "name": "provider",
@@ -11957,6 +11975,24 @@
               ],
               "description": "CSV of served models.",
               "title": "Model"
+            }
+          },
+          {
+            "description": "CSV of caller-requested model identifiers.",
+            "in": "query",
+            "name": "requested_model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "CSV of caller-requested model identifiers.",
+              "title": "Requested Model"
             }
           }
         ],
@@ -12028,7 +12064,7 @@
             }
           },
           {
-            "description": "CSV of project,funding,app,provider,model,day. Default project,funding.",
+            "description": "CSV of project,funding,app,license,provider,model,requested_model,day. Default project,funding.",
             "in": "query",
             "name": "group_by",
             "required": false,
@@ -12041,7 +12077,7 @@
                   "type": "null"
                 }
               ],
-              "description": "CSV of project,funding,app,provider,model,day. Default project,funding.",
+              "description": "CSV of project,funding,app,license,provider,model,requested_model,day. Default project,funding.",
               "title": "Group By"
             }
           },
@@ -12094,6 +12130,24 @@
             }
           },
           {
+            "description": "CSV of licence uuids, or 'none'.",
+            "in": "query",
+            "name": "license",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "CSV of licence uuids, or 'none'.",
+              "title": "License"
+            }
+          },
+          {
             "in": "query",
             "name": "provider",
             "required": false,
@@ -12123,6 +12177,24 @@
                 }
               ],
               "title": "Model"
+            }
+          },
+          {
+            "description": "CSV of caller-requested model identifiers.",
+            "in": "query",
+            "name": "requested_model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "CSV of caller-requested model identifiers.",
+              "title": "Requested Model"
             }
           }
         ],
