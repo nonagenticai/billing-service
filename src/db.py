@@ -737,6 +737,8 @@ ADDITIVE_MIGRATIONS: tuple[str, ...] = (
     "requested_model VARCHAR(128) NOT NULL DEFAULT '__unknown__'",
     "ALTER TABLE billing_cost_usage_daily ADD COLUMN IF NOT EXISTS "
     "license_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'::uuid",
+    "ALTER TABLE billing_cost_usage_daily ADD COLUMN IF NOT EXISTS "
+    "service_key VARCHAR(64) NOT NULL DEFAULT 'unknown'",
     # --- tenant_credit_ledger + billing_invoices.prepaid_credit_applied_usd
     # (alembic 0055). Prepaid credit: close_period writes the invoice column
     # and the ledger's drawdown row, so both must exist before the migration
