@@ -506,6 +506,9 @@ class CostUsageDaily(Base):
     id: Mapped[uuid.UUID] = mapped_column(DBUUID(), primary_key=True, default=_new_uuid)
     bucket_date: Mapped[date] = mapped_column(Date, nullable=False)
     tenant_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), nullable=False)
+    service_key: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="unknown", server_default="unknown"
+    )
     license_id: Mapped[uuid.UUID] = mapped_column(
         DBUUID(),
         nullable=False,
@@ -532,6 +535,7 @@ class CostUsageDaily(Base):
         UniqueConstraint(
             "bucket_date",
             "tenant_id",
+            "service_key",
             "license_id",
             "project_id",
             "actor_id",

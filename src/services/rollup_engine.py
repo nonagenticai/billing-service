@@ -1116,6 +1116,7 @@ async def rollup_daily(
             await session.execute(
                 select(
                     CostEvent.tenant_id,
+                    CostEvent.service_key,
                     _clic.label("license_id"),
                     _cproj.label("project_id"),
                     _cactor.label("actor_id"),
@@ -1136,6 +1137,7 @@ async def rollup_daily(
                 )
                 .group_by(
                     CostEvent.tenant_id,
+                    CostEvent.service_key,
                     _clic,
                     _cproj,
                     _cactor,
@@ -1155,6 +1157,7 @@ async def rollup_daily(
                             "id": uuid.uuid4(),
                             "bucket_date": target_date,
                             "tenant_id": u.tenant_id,
+                            "service_key": u.service_key,
                             "license_id": u.license_id,
                             "project_id": u.project_id,
                             "actor_id": u.actor_id,

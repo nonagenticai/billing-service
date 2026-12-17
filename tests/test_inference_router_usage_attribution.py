@@ -136,6 +136,7 @@ async def test_cost_event_round_trip_keeps_four_identifiers_app_and_licence(
     assert usage_by_model["medium"].provider == "pgx-local"
     assert usage_by_model["small"].served_model == "openbmb/MiniCPM5-15B-A2.5B-MLX"
     assert usage_by_model["large"].served_model == "deepseek-v4-flash"
+    assert {row.service_key for row in usage} == {"inference-router"}
 
 
 @pytest.mark.integration
@@ -204,6 +205,63 @@ class TestBreakdownByRequestedModelAppAndLicence:
             assert dims[model]["license"] == license_id
             assert dims[model]["model"] == served
             assert dims[model]["provider"] == provider
+
+    async def test_service_key_filter_isolates_inference_router_usage(
+        self, app_client, db_session_factory
+    ):
+        tenant, day, license_id, app_key = await self._seed(db_session_factory)
+        other = _make_cost(
+            tenant_id=tenant,
+            license_id=license_id,
+            app_id=app_key,
+            service_key="other-service",
+            provider="pgx-local",
+            model="medium",
+            served_model="local-llm",
+            cost_usd="0.00000000",
+            timestamp=datetime.combine(day, time(3, 30), tzinfo=UTC).isoformat(),
+        )
+        assert await flush_costs([other], db_session_factory, None) == 1
+        await rollup_daily(db_session_factory, target_date=day)
+
+        scoped = app_client.get(
+            PATH,
+            params={
+                "tenant_id": tenant,
+                "from": day.isoformat(),
+                "to": day.isoformat(),
+                "group_by": "requested_model,app,license",
+                "service_key": "inference-router",
+            },
+            headers=BEARER,
+        )
+        assert scoped.status_code == 200, scoped.text
+        rows = scoped.json()["data"]["rows"]
+        assert {row["dims"]["requested_model"] for row in rows} == {
+            "local-llm",
+            "medium",
+            "small",
+            "large",
+        }
+        assert len(rows) == 4
+        assert all(row["dims"]["app"] == app_key for row in rows)
+        assert all(row["dims"]["license"] == license_id for row in rows)
+
+        unscoped = app_client.get(
+            PATH,
+            params={
+                "tenant_id": tenant,
+                "from": day.isoformat(),
+                "to": day.isoformat(),
+                "group_by": "service_key",
+            },
+            headers=BEARER,
+        )
+        assert unscoped.status_code == 200, unscoped.text
+        keys = {
+            row["dims"]["service_key"]: row["events"] for row in unscoped.json()["data"]["rows"]
+        }
+        assert keys == {"inference-router": 4, "other-service": 1}
 
     async def test_filters_by_requested_model_and_licence(self, app_client, db_session_factory):
         tenant, day, license_id, _app_key = await self._seed(db_session_factory)

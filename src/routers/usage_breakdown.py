@@ -68,6 +68,7 @@ DIMENSIONS: dict[str, Any] = {
     "actor": CostUsageDaily.actor_id,
     "funding": CostUsageDaily.funding,
     "app": CostUsageDaily.app_id,
+    "service_key": CostUsageDaily.service_key,
     "license": CostUsageDaily.license_id,
     "provider": CostUsageDaily.provider,
     "model": CostUsageDaily.served_model,
@@ -172,6 +173,7 @@ async def _breakdown(
     actor_ids: list[uuid.UUID],
     funding: str | None,
     app: str | None,
+    service_key: str | None,
     license_id: str | None,
     provider: str | None,
     model: str | None,
@@ -195,6 +197,8 @@ async def _breakdown(
         # An empty resolution (only unregistered keys) is an IN () that matches
         # nothing -- never a dropped filter, which would widen the read to all apps.
         filters.append(CostUsageDaily.app_id.in_(await _app_filter(session, app)))
+    if _csv(service_key):
+        filters.append(CostUsageDaily.service_key.in_(_csv(service_key)))
     if _csv(license_id):
         filters.append(
             CostUsageDaily.license_id.in_(_uuid_filter("license", license_id, NULL_LICENSE_ID))
@@ -283,13 +287,14 @@ async def usage_cross_breakdown(
     to_date: date | None = Query(default=None, alias="to"),
     group_by: str | None = Query(
         default=None,
-        description="CSV of project,actor,funding,app,license,provider,model,"
+        description="CSV of project,actor,funding,app,service_key,license,provider,model,"
         "requested_model,day. Default project,actor,funding.",
     ),
     project_id: str | None = Query(default=None, description="CSV of uuids, or 'none'."),
     actor_id: str | None = Query(default=None, description="CSV of uuids, or 'none'."),
     funding: str | None = Query(default=None, description="CSV of funding values."),
     app: str | None = Query(default=None, description="CSV of app keys / app uuids, or 'none'."),
+    service_key: str | None = Query(default=None, description="CSV of service keys."),
     license_id: str | None = Query(
         default=None, alias="license", description="CSV of licence uuids, or 'none'."
     ),
@@ -301,7 +306,7 @@ async def usage_cross_breakdown(
     session: AsyncSession = Depends(get_session),
     _service: dict = Depends(require_usage_breakdown_reader),
 ) -> dict:
-    """Usage + cost for ONE tenant, grouped by any of project/actor/funding/app/license/provider/model/requested_model/day."""
+    """Usage + cost for ONE tenant, grouped by any of project/actor/funding/app/service_key/license/provider/model/requested_model/day."""
     header_tenant = request.headers.get("x-tenant-id") or ""
     raw_tenant = tenant_id or header_tenant
     if not raw_tenant:
@@ -321,6 +326,7 @@ async def usage_cross_breakdown(
         actor_ids=_uuid_filter("actor_id", actor_id, NULL_ACTOR_ID),
         funding=funding,
         app=app,
+        service_key=service_key,
         license_id=license_id,
         provider=provider,
         model=model,
@@ -352,12 +358,13 @@ async def usage_cross_breakdown_me(
     to_date: date | None = Query(default=None, alias="to"),
     group_by: str | None = Query(
         default=None,
-        description="CSV of project,funding,app,license,provider,model,requested_model,day. "
+        description="CSV of project,funding,app,service_key,license,provider,model,requested_model,day. "
         "Default project,funding.",
     ),
     project_id: str | None = Query(default=None),
     funding: str | None = Query(default=None),
     app: str | None = Query(default=None),
+    service_key: str | None = Query(default=None, description="CSV of service keys."),
     license_id: str | None = Query(
         default=None, alias="license", description="CSV of licence uuids, or 'none'."
     ),
@@ -391,6 +398,7 @@ async def usage_cross_breakdown_me(
         actor_ids=[actor],
         funding=funding,
         app=app,
+        service_key=service_key,
         license_id=license_id,
         provider=provider,
         model=model,

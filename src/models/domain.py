@@ -431,8 +431,9 @@ class UsageBreakdownRow(BaseModel):
     ``dims`` holds exactly the requested ``group_by`` dimensions. ``project`` /
     ``actor`` / ``app`` / ``license`` are ``null`` for spend with no project / no
     acting person / no app / no licence; ``app`` is the registry app KEY when
-    registered, else the app uuid. ``model`` is the served model and
-    ``requested_model`` is the caller-facing model identifier.
+    registered, else the app uuid. ``service_key`` isolates one emitting
+    service; ``model`` is the served model and ``requested_model`` is the
+    caller-facing model identifier.
     ``funding`` is one of local_gpu / platform_external / tenant_byo / unknown.
     """
 
