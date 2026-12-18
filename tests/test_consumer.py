@@ -68,6 +68,15 @@ class TestExtractServiceKey:
         assert extract_service_key("/improvement-loop/api/usage") == "improvement-loop"
         assert extract_service_key("/rtx/v1/chat") == "vllm"
         assert extract_service_key("/vllm/v1/chat") == "vllm"
+        # Modality hosts behind the public gateway (gitops route-registry:
+        # /vlm/, /ocr/, /tts/, /asr/ -> metering_service_key; /image-gen/ is
+        # conveyor's image_gen service).
+        assert extract_service_key("/vlm/v1/chat/completions") == "vlm"
+        assert extract_service_key("/ocr/v1/ocr") == "ocr"
+        assert extract_service_key("/tts/api/tts/synthesize") == "tts"
+        assert extract_service_key("/asr/api/asr/transcribe") == "asr"
+        assert extract_service_key("/asr/api/transcribe") == "asr"
+        assert extract_service_key("/image-gen/v1/images/generations") == "image_gen"
         # laya Jev bridge (gitops route-registry: /laya/ -> metering_service_key laya)
         assert extract_service_key("/laya/v1/systemone") == "laya"
         # KAG Ecosystem
@@ -101,6 +110,42 @@ class TestExtractServiceKey:
         assert extract_service_key("/api/deliverability-signals") == "unmapped:api"
         assert extract_service_key("/api/webhooks/n8n/router-dedupe") == "unmapped:api"
         assert "/api" not in SERVICE_KEY_MAP
+
+    def test_modality_prefixes_use_their_intended_billing_keys(self):
+        """Route-registry metering_service_key values, not the licence app_key.
+
+        TTS/ASR are bound to licence app ``speech``, but the billing keys the
+        route registry declares are ``tts`` and ``asr``; ``/vlm/`` and
+        ``/ocr/`` belong to the conveyor app yet meter as ``vlm`` and ``ocr``.
+        """
+        assert extract_service_key("/vlm/v1/chat/completions") == "vlm"
+        assert extract_service_key("/ocr/v1/ocr") == "ocr"
+        assert extract_service_key("/tts/api/tts/synthesize") == "tts"
+        assert extract_service_key("/asr/api/asr/transcribe") == "asr"
+        assert extract_service_key("/asr/api/transcribe") == "asr"
+        assert extract_service_key("/image-gen/v1/images/generations") == "image_gen"
+
+    def test_longest_matching_prefix_wins(self):
+        """A shorter prefix must never shadow a longer sibling."""
+        assert extract_service_key("/vllm/v1/chat/completions") == "vllm"
+        assert extract_service_key("/vlm/v1/chat/completions") == "vlm"
+        assert extract_service_key("/kag-graph/ingest") == "kag-graph"
+        assert extract_service_key("/kag/orchestrate") == "kag"
+
+    def test_stripped_upstream_paths_stay_unmapped(self):
+        """license-authz sees the public path BEFORE the edge prefix rewrite.
+
+        The post-rewrite paths alone are shared with other services and must
+        not be guessed onto vlm/ocr/tts/asr.
+        """
+        assert extract_service_key("/v1/chat/completions") == "unmapped:v1"
+        assert extract_service_key("/v1/ocr") == "unmapped:v1"
+        assert extract_service_key("/api/tts/synthesize") == "unmapped:api"
+        assert extract_service_key("/api/transcribe") == "unmapped:api"
+
+    def test_declared_payload_key_cannot_override_modality_prefix(self):
+        fields = {"service" + "_key": "inference-router"}  # pragma: allowlist secret
+        assert extract_service_key("/ocr/v1/ocr", fields) == "ocr"
 
     def test_all_service_key_map_entries_covered(self):
         """Exhaustively verify every SERVICE_KEY_MAP prefix returns the expected key."""
