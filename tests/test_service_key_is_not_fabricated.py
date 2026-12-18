@@ -394,9 +394,9 @@ class TestKagQuerySurfaceIsAttributedToKag:
       already emits", and its cost-bus emitter posts under ``KAG_SERVICE``.
 
     The ordering assertion below is the load-bearing one: ``extract_service_key``
-    walks :data:`SERVICE_KEY_MAP` in insertion order and returns on the first
-    ``startswith``, so a new entry can only be proven safe by showing every
-    previously-mapped path still resolves to what it did before.
+    picks the longest matching prefix, so a new entry can only be proven safe
+    by showing every previously-mapped path still resolves to what it did
+    before.
     """
 
     @pytest.mark.parametrize(

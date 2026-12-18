@@ -245,6 +245,22 @@ SERVICE_KEY_MAP: dict[str, str] = {
     "/improvement-loop": "improvement-loop",
     "/rtx": "vllm",
     "/vllm": "vllm",
+    # Modality hosts behind the public gateway. gitops route-registry.yaml
+    # declares the path_prefix and metering_service_key for the first four;
+    # /image-gen/ is bound by license-authz to conveyor and named by conveyor's
+    # service_endpoint vocabulary (image_gen). license-authz runs at the edge
+    # BEFORE the Istio rewrite strips these prefixes, so usage events carry the
+    # prefixed path (e.g. /vlm/v1/chat/completions, /ocr/v1/ocr,
+    # /tts/api/tts/synthesize, /asr/api/transcribe, /image-gen/v1/images/
+    # generations). The stripped upstream paths are deliberately NOT mapped:
+    # /v1/chat/completions and /v1/ocr alone cannot identify a modality host.
+    # ``speech`` is only the licence app_key for /tts/ and /asr/, not their
+    # billing service key (route-registry: metering_service_key tts / asr).
+    "/vlm": "vlm",
+    "/ocr": "ocr",
+    "/tts": "tts",
+    "/asr": "asr",
+    "/image-gen": "image_gen",
     # ``/laya/*`` -- the laya Jev bridge on pgx (host service, port 9210), the
     # licence-gated public route https://api.nonagentic.ai/laya/. gitops
     # clusters/strato/route-registry.yaml declares it ``path_prefix: /laya/``,
@@ -366,8 +382,10 @@ def extract_service_key(path: str, fields: Mapping[str, str] | None = None) -> s
 
     Resolution order:
 
-    a. a prefix in :data:`SERVICE_KEY_MAP` → its key. UNCHANGED, and first, so
-       every currently-mapped path resolves exactly as it did before.
+    a. the LONGEST matching prefix in :data:`SERVICE_KEY_MAP` → its key.
+       UNCHANGED for every path mapped before (no existing entry is shadowed),
+       and first, so every currently-mapped path resolves exactly as it did
+       before.
     b. an explicit ``service_key`` on the payload → that value. The emitter
        naming ITSELF is evidence; deriving a name from its path is a guess.
        Measured 2026-09-05 on the live streams: ``billing:costs`` entries carry
@@ -383,9 +401,13 @@ def extract_service_key(path: str, fields: Mapping[str, str] | None = None) -> s
        service being CONSUMED. Silently mixing the two under one label would
        replace a visible fabrication with an invisible one.
     """
-    for prefix, key in SERVICE_KEY_MAP.items():
-        if path.startswith(prefix):
-            return key
+    matched_prefix = max(
+        (prefix for prefix in SERVICE_KEY_MAP if path.startswith(prefix)),
+        key=len,
+        default=None,
+    )
+    if matched_prefix is not None:
+        return SERVICE_KEY_MAP[matched_prefix]
 
     if fields:
         declared = fields.get("service_key")
