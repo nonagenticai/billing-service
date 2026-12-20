@@ -79,6 +79,10 @@ class TestExtractServiceKey:
         assert extract_service_key("/image-gen/v1/images/generations") == "image_gen"
         # laya Jev bridge (gitops route-registry: /laya/ -> metering_service_key laya)
         assert extract_service_key("/laya/v1/systemone") == "laya"
+        # jeveration self-hosted GPU model: edge sees /jeveration/ before the
+        # proxy strips it to the service's /v1/* routes
+        assert extract_service_key("/jeveration/v1/chat/completions") == "jeveration"
+        assert extract_service_key("/jeveration/v1/models") == "jeveration"
         # KAG Ecosystem
         assert extract_service_key("/kag-graph/api/query") == "kag-graph"
         assert extract_service_key("/kag-orchestrator/api/run") == "kag-orchestrator"
@@ -160,6 +164,7 @@ class TestExtractServiceKey:
         assert extract_service_key("/workers") == "workers"
         assert extract_service_key("/kanban") == "kanban"
         assert extract_service_key("/skills") == "skill-builder"
+        assert extract_service_key("/jeveration") == "jeveration"
 
     # ⛔ THE FOUR TESTS BELOW USED TO PIN THE FABRICATION AS THE SPEC.
     # They asserted that an unmapped path returns its FIRST PATH SEGMENT
