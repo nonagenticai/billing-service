@@ -271,6 +271,14 @@ SERVICE_KEY_MAP: dict[str, str] = {
     # BillingServiceKeyUnmappedSustained. One owner, one key, like ``/query``
     # above; it decides no price (no ``laya`` rate row exists).
     "/laya": "laya",
+    # ``/jeveration/*`` -- the self-hosted GPU model on pgx behind the
+    # licence-gated public route https://api.nonagentic.ai/jeveration/. The
+    # edge (license-authz) sees the ORIGINAL prefixed path before the proxy
+    # strips it to Jeveration's /v1/* routes, so the stripped path is
+    # deliberately NOT mapped (a bare /v1/* shape is shared across services).
+    # One owner, one key; the per-request billing_app_cost_rates row is seeded
+    # by alembic 0059 at 0 (self-hosted, no per-request charge).
+    "/jeveration": "jeveration",
     # Storage & Ingestion
     "/storage": "storage",
     "/ingestion": "ingestion",
