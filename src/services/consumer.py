@@ -269,7 +269,8 @@ SERVICE_KEY_MAP: dict[str, str] = {
     # /laya/v1/systemone call under ``unmapped:laya`` (9 rows, 2026-10-24
     # 16:15-17:59Z, all status=allowed) and fired
     # BillingServiceKeyUnmappedSustained. One owner, one key, like ``/query``
-    # above; it decides no price (no ``laya`` rate row exists).
+    # above; the per-request billing_app_cost_rates row is seeded by alembic
+    # 0060 at 0 (self-hosted Jev bridge, no per-request charge).
     "/laya": "laya",
     # ``/jeveration/*`` -- the self-hosted GPU model on pgx behind the
     # licence-gated public route https://api.nonagentic.ai/jeveration/. The
