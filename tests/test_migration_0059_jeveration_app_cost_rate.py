@@ -102,8 +102,9 @@ async def test_0059_seeds_jeveration_rate_at_zero_and_downgrade_removes_it() -> 
         assert _rate(eng) == Decimal(0)
         with eng.connect() as conn:
             assert (
+                # workers (bystander) + jeveration (0059) + laya (0060 at head)
                 conn.execute(sa.text("SELECT count(*) FROM billing_app_cost_rates")).scalar_one()
-                == 2
+                == 3
             )
 
         await asyncio.to_thread(command.downgrade, _cfg(url), PREVIOUS)
