@@ -293,6 +293,23 @@ class Settings(BaseSettings):
             "not re-staged before the flusher acks it."
         ),
     )
+    # Stale consumer-group member pruning. Every pod rollout creates a new
+    # consumer name (Kubernetes HOSTNAME) and nothing else ever removed the old
+    # ones: measured live 2026-12-23, the group had 519 consumers on
+    # billing:events and 521 on billing:costs over ~120 days. A consumer other
+    # than this pod's that has PENDING == 0 and has been idle longer than this
+    # threshold is deleted with XGROUP DELCONSUMER. Consumers with pending
+    # entries are NEVER deleted: DELCONSUMER discards their PEL entries, which
+    # XAUTOCLAIM must reclaim instead. 7 days is well past any plausible pause
+    # in a live replica's continuous XREADGROUP polling.
+    consumer_stale_idle_seconds: int = Field(
+        default=7 * 24 * 60 * 60,
+        description=(
+            "Idle time (seconds) after which a consumer-group member other than "
+            "this pod with PENDING == 0 is removed via XGROUP DELCONSUMER. "
+            "Prevents unbounded accumulation of one dead consumer per rollout."
+        ),
+    )
     # FIX A1 — age-bound the cost stream from the consumer loop (not only the
     # leader-gated rollup loop, whose pgbouncer-session advisory-lock election
     # can be down). XTRIM MINID is idempotent, so both replicas trimming is
