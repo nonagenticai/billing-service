@@ -248,6 +248,17 @@ def get_redis() -> aioredis.Redis | None:
     return _redis
 
 
+def resolve_redis(override: aioredis.Redis | None = None) -> aioredis.Redis | None:
+    """Return the client a background loop should use on this iteration.
+
+    ``override`` is a caller-supplied client (tests, or a loop wired to a fixed
+    connection). When it is ``None`` the loop asks :func:`get_redis` afresh, so
+    a supervised client rebuild reaches long-lived loops too instead of leaving
+    them talking to the dead boot-time object.
+    """
+    return override if override is not None else get_redis()
+
+
 async def close_redis() -> None:
     """Close the Redis connection."""
     global _redis  # noqa: PLW0603

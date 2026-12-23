@@ -84,6 +84,10 @@ class MeteringHourly(Base):
             name="uq_hourly",
         ),
         Index("ix_metering_hourly_tenant_name", "tenant_name"),
+        # Leading time index: max(bucket_hour), range lag/gap scans and the
+        # daily rollup's hour-range read all predicate on bucket_hour, which was
+        # only the 7th column of uq_hourly (migration 0062).
+        Index("ix_metering_hourly_bucket_hour", "bucket_hour"),
     )
 
 
@@ -124,6 +128,7 @@ class MeteringDaily(Base):
             name="uq_daily",
         ),
         Index("ix_metering_daily_tenant_name", "tenant_name"),
+        Index("ix_metering_daily_bucket_date", "bucket_date"),
     )
 
 
@@ -331,6 +336,7 @@ class CostDaily(Base):
         # range) — unlike the raw event tables, this rollup IS grouped by
         # project, which is what earns the index here and denies it there.
         Index("ix_cost_daily_tenant_project_date", "tenant_id", "project_id", "bucket_date"),
+        Index("ix_cost_daily_bucket_date", "bucket_date"),
     )
 
     @classmethod

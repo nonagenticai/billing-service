@@ -1,5 +1,6 @@
 """SQLAlchemy async engine and session factory (psycopg3 driver)."""
 
+import asyncio
 from collections.abc import AsyncGenerator
 
 import structlog
@@ -111,8 +112,8 @@ ADDITIVE_MIGRATIONS: tuple[str, ...] = (
     # --- Per-user metering: subject_id on raw + rollup tables ---
     # Raw event tables: nullable subject_id + index.
     "ALTER TABLE billing_metering_events ADD COLUMN IF NOT EXISTS subject_id UUID",
-    "CREATE INDEX IF NOT EXISTS ix_events_subject_created "
-    "ON billing_metering_events (subject_id, created_at)",
+    # ix_events_subject_created was dropped in migration 0062: no service query
+    # predicates on metering_events.subject_id (raw rows are read by created_at).
     "ALTER TABLE billing_cost_events ADD COLUMN IF NOT EXISTS subject_id UUID",
     "CREATE INDEX IF NOT EXISTS ix_costs_subject_created ON billing_cost_events (subject_id, created_at)",
     # Rollup tables: NOT NULL subject_id with sentinel default. The sentinel
@@ -204,7 +205,7 @@ ADDITIVE_MIGRATIONS: tuple[str, ...] = (
     "ALTER TABLE billing_metering_events ADD COLUMN IF NOT EXISTS tenant_name VARCHAR(255)",
     "UPDATE billing_metering_events SET tenant_name = '' WHERE tenant_name IS NULL",
     "ALTER TABLE billing_metering_events ALTER COLUMN tenant_name SET NOT NULL",
-    "CREATE INDEX IF NOT EXISTS ix_metering_events_tenant_name ON billing_metering_events (tenant_name)",
+    # ix_metering_events_tenant_name dropped in migration 0062 (no predicate).
     "ALTER TABLE billing_cost_events ADD COLUMN IF NOT EXISTS tenant_name VARCHAR(255)",
     "UPDATE billing_cost_events SET tenant_name = '' WHERE tenant_name IS NULL",
     "ALTER TABLE billing_cost_events ALTER COLUMN tenant_name SET NOT NULL",
@@ -817,6 +818,10 @@ async def init_db(settings: Settings) -> None:
         "pool_size": 5,
         "max_overflow": 10,
         "pool_pre_ping": True,
+        # Bound pool checkout and connection establishment: an unbounded
+        # checkout makes the 10s readiness probe wait behind a saturated pool.
+        "pool_timeout": 10,
+        "connect_args": {"connect_timeout": 5},
     }
 
     _engine = create_async_engine(settings.database_url, **engine_kwargs)
@@ -956,10 +961,13 @@ async def get_engine_for_check() -> bool:
     if _engine is None:
         return False
     try:
-        async with _engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
+        # The readiness probe runs every 10s; without a bound it can wait out
+        # the whole pool_timeout behind a saturated pool.
+        async with asyncio.timeout(5):
+            async with _engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
         return True
-    except SQLAlchemyError:
+    except SQLAlchemyError, TimeoutError:
         logger.debug("health_check_failed", exc_info=True)
         return False
 

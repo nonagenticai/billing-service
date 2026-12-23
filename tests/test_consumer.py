@@ -1,6 +1,7 @@
 """Tests for the Redis stream consumer."""
 
 import asyncio
+import contextlib
 import os
 import sys
 import uuid
@@ -1894,3 +1895,70 @@ class TestPruneStaleConsumers:
 
         assert len(event_buffer) == 1
         assert event_buffer[0]["_service_key"] == "workers"
+
+
+# ---------------------------------------------------------------------------
+# Loop resilience: an unenumerated exception must not kill the consumer task,
+# and a supervised client rebuild must reach the long-lived loop.
+# ---------------------------------------------------------------------------
+
+
+async def test_consumer_loop_survives_an_unenumerated_exception(fake_redis):
+    settings = _test_settings()
+    await ensure_consumer_groups(fake_redis, settings)
+    calls = 0
+
+    async def _boom(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise AttributeError("unexpected shape")
+
+    fake_redis.xreadgroup = _boom
+    stop_event = asyncio.Event()
+    task = asyncio.create_task(consume_events(fake_redis, settings, [], [], stop_event))
+    try:
+        for _ in range(60):
+            if calls >= 2:
+                break
+            await asyncio.sleep(0.05)
+        assert calls >= 2, "the consumer must retry after an unexpected exception"
+        assert not task.done(), "the consumer task must not die on an unexpected exception"
+    finally:
+        stop_event.set()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_consumer_loop_resolves_the_live_client_each_iteration(fake_redis, monkeypatch):
+    import redis_client
+
+    settings = _test_settings()
+    monkeypatch.setattr(redis_client, "_redis", None)
+    event_buffer: list[dict] = []
+    cost_buffer: list[dict] = []
+    stop_event = asyncio.Event()
+    task = asyncio.create_task(
+        consume_events(None, settings, event_buffer, cost_buffer, stop_event)
+    )
+    try:
+        await asyncio.sleep(0.2)
+        assert not task.done(), "no client yet: the loop waits instead of dying"
+        await ensure_consumer_groups(fake_redis, settings)
+        await fake_redis.xadd(
+            settings.events_stream,
+            {"tenant_id": T("t1"), "path": "/workers/api/tasks", "status_code": "200"},
+        )
+        # A supervised rebuild installs a new module-global client; the loop must
+        # pick it up on its next iteration.
+        monkeypatch.setattr(redis_client, "_redis", fake_redis)
+        for _ in range(60):
+            if event_buffer:
+                break
+            await asyncio.sleep(0.1)
+        assert len(event_buffer) == 1
+    finally:
+        stop_event.set()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task

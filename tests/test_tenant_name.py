@@ -67,7 +67,6 @@ class TestTenantNameSchema:
     @pytest.mark.parametrize(
         "model,idx_name",
         [
-            (MeteringEvent, "ix_metering_events_tenant_name"),
             (CostEvent, "ix_cost_events_tenant_name"),
             (MeteringHourly, "ix_metering_hourly_tenant_name"),
             (MeteringDaily, "ix_metering_daily_tenant_name"),
