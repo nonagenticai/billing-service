@@ -65,6 +65,7 @@ MODELS_DB = "_vm_models"
 _TABLES = """
 SELECT tablename FROM pg_tables
 WHERE schemaname = 'public' AND tablename NOT LIKE 'billing\\_cost\\_events\\_%'
+  AND tablename NOT LIKE 'billing\\_metering\\_events\\_%'
   AND tablename <> 'alembic_version'
 ORDER BY 1
 """
@@ -72,6 +73,7 @@ _COLUMNS = """
 SELECT table_name, column_name || ' ' || data_type || ' null=' || is_nullable
 FROM information_schema.columns
 WHERE table_schema = 'public' AND table_name NOT LIKE 'billing\\_cost\\_events\\_%'
+  AND table_name NOT LIKE 'billing\\_metering\\_events\\_%'
   AND table_name <> 'alembic_version'
 """
 # Keyed on (table, DEFINITION) with the object's NAME deliberately dropped.
@@ -85,6 +87,7 @@ FROM pg_constraint c
 JOIN pg_class r ON r.oid = c.conrelid
 JOIN pg_namespace n ON n.oid = r.relnamespace
 WHERE n.nspname = 'public' AND r.relname NOT LIKE 'billing\\_cost\\_events\\_%'
+  AND r.relname NOT LIKE 'billing\\_metering\\_events\\_%'
   AND r.relname <> 'alembic_version' AND c.contype IN ('p', 'u', 'f', 'c')
 """
 _INDEXES = """
@@ -92,6 +95,7 @@ SELECT tablename,
        regexp_replace(indexdef, '^CREATE (UNIQUE )?INDEX [a-z0-9_]+ ON ', '\\1ON ')
 FROM pg_indexes
 WHERE schemaname = 'public' AND tablename NOT LIKE 'billing\\_cost\\_events\\_%'
+  AND tablename NOT LIKE 'billing\\_metering\\_events\\_%'
   AND tablename <> 'alembic_version'
 """
 
@@ -157,11 +161,15 @@ def main() -> int:
         print(f"INFO migration-only tables (no ORM model): {only_chain_t}")
     if only_models_t:
         print(f"FAIL model-only tables (no migration creates them): {only_models_t}")
-    # `billing_cost_events` is RANGE-partitioned by the chain and cannot be by
-    # create_all, so its structures differ for reasons that are correct: the
-    # partition key forces `PRIMARY KEY (id, created_at)`, and every index on a
-    # partitioned parent renders as `ON ONLY`. Comparing it would fail forever.
-    shared = (chain["tables"] & models["tables"]) - {"billing_cost_events"}
+    # `billing_cost_events` and (since alembic 0064) `billing_metering_events`
+    # are RANGE-partitioned by the chain and cannot be by create_all, so their
+    # structures differ for reasons that are correct: the partition key forces
+    # `PRIMARY KEY (id, created_at)`, and every index on a partitioned parent
+    # renders as `ON ONLY`. Comparing them would fail forever.
+    shared = (chain["tables"] & models["tables"]) - {
+        "billing_cost_events",
+        "billing_metering_events",
+    }
 
     failures = 1 if only_models_t else 0
     for kind in ("columns", "constraints", "indexes"):

@@ -554,3 +554,31 @@ class CostUsageDaily(Base):
         ),
         Index("ix_cost_usage_daily_tenant_date", "tenant_id", "bucket_date"),
     )
+
+
+class RollupDailyState(Base):
+    """Per-day source fingerprint recorded by the last ``rollup_daily`` pass (alembic 0063).
+
+    ``catchup_daily`` re-rolls the trailing ``daily_reconcile_days`` (default 3)
+    complete days on every daily pass so a day first rolled from incomplete
+    sources is restated. Most of those days have not received a new event since
+    the previous pass; this table lets the catch-up skip them without weakening
+    correctness.
+
+    ``source_fingerprint`` is a deterministic text digest of the two inputs
+    ``rollup_daily`` aggregates for ``bucket_date`` (cost events by resolved
+    event day / UTC day, plus the day's ``billing_metering_hourly`` rows). It is
+    computed as the FIRST statement of the ``rollup_daily`` transaction and
+    stored in the SAME transaction as the rewritten rollup rows, so the stored
+    fingerprint is always a snapshot no newer than the data that was rolled:
+    any row committed at or after the rollup is still outside the recorded
+    fingerprint and forces one re-roll on the next pass — never a skip.
+    """
+
+    __tablename__ = "billing_rollup_daily_state"
+
+    bucket_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    source_fingerprint: Mapped[str] = mapped_column(String(128), nullable=False)
+    rolled_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )

@@ -17,6 +17,7 @@ import contextlib
 import decimal
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -2281,3 +2282,112 @@ class TestRollupIsLeaderGauge:
         """
         value = await self._run_one_tick(_RaisingLeader, test_settings, _NO_DB)
         assert value == 0.0
+
+
+# ===========================================================================
+# Heavy diagnostic scan throttle (Settings.diagnostic_scan_interval_seconds)
+# ===========================================================================
+
+
+@pytest.mark.unit
+class TestDiagnosticScanThrottle:
+    def test_due_on_first_scan(self):
+        assert aggregator._diagnostic_scan_due(None, 100.0, 900.0) is True
+
+    def test_not_due_inside_interval(self):
+        assert aggregator._diagnostic_scan_due(100.0, 999.0, 900.0) is False
+
+    def test_due_at_and_after_interval(self):
+        assert aggregator._diagnostic_scan_due(100.0, 1000.0, 900.0) is True
+        assert aggregator._diagnostic_scan_due(100.0, 1500.0, 900.0) is True
+
+    def test_zero_interval_disables_throttle(self):
+        assert aggregator._diagnostic_scan_due(100.0, 100.5, 0.0) is True
+        assert aggregator._diagnostic_scan_due(100.0, 100.0, -1.0) is True
+
+    @pytest.mark.parametrize("interval", [0.0, 900.0])
+    async def test_loop_runs_heavy_group_only_when_due(self, test_settings, interval):
+        """With a long interval the group runs once on the first leader tick;
+        with 0 it runs every tick.
+
+        Every DB-touching callee on the leader tick is patched so a tick costs
+        microseconds and many ticks happen inside the sleep.
+        """
+        stop_event = asyncio.Event()
+        test_settings.rollup_interval_seconds = 0.01
+        test_settings.leader_retry_interval_seconds = 0.01
+        test_settings.diagnostic_scan_interval_seconds = interval
+
+        attribution = AsyncMock()
+        divergence = AsyncMock()
+        freshness = AsyncMock()
+        unregistered = AsyncMock()
+        archived = AsyncMock()
+
+        class _Ctx:
+            async def __aenter__(self):
+                return AsyncMock()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        not_complete = SimpleNamespace(
+            rolled=[],
+            remaining=1,
+            boundary=datetime.now(UTC).date(),
+            due=1,
+            skipped=[],
+            complete=False,
+        )
+        with (
+            patch("services.aggregator.AsyncLeaderElection", _AlwaysLeader),
+            patch("services.aggregator.rollup_hourly", new_callable=AsyncMock),
+            patch("services.aggregator.metering_hourly_lag_hours", new_callable=AsyncMock),
+            patch("services.aggregator.run_ledger_guard_audit", new_callable=AsyncMock),
+            patch("services.aggregator.cost_events_oldest_age_seconds", new_callable=AsyncMock),
+            patch("services.aggregator.ensure_cost_event_partitions", new_callable=AsyncMock),
+            patch("services.aggregator.ensure_metering_event_partitions", new_callable=AsyncMock),
+            patch(
+                "services.aggregator.missing_event_hours",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch("services.aggregator.late_event_hours", new_callable=AsyncMock, return_value=[]),
+            patch(
+                "services.aggregator.catchup_daily",
+                new_callable=AsyncMock,
+                return_value=not_complete,
+            ),
+            patch("services.aggregator.daily_rollup_lag_days", new_callable=AsyncMock),
+            patch("services.aggregator.unrolled_source_days", new_callable=AsyncMock),
+            patch("services.aggregator.daily_actor_axis_cardinality", new_callable=AsyncMock),
+            patch("services.aggregator.daily_rollup_date_gaps", new_callable=AsyncMock),
+            patch("services.aggregator.run_attribution_audit", attribution),
+            patch("services.aggregator.run_tenant_id_divergence_audit", divergence),
+            patch("services.aggregator.publish_emitter_freshness", freshness),
+            patch("services.aggregator.publish_unregistered_tenant_spend", unregistered),
+            patch("services.aggregator.publish_archived_tenant_spend", archived),
+        ):
+            task = asyncio.create_task(run_rollup_loop(test_settings, _Ctx, stop_event))
+            await asyncio.sleep(0.2)
+            stop_event.set()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        assert attribution.await_count >= 1
+        assert divergence.await_count == attribution.await_count
+        assert freshness.await_count == attribution.await_count
+        assert unregistered.await_count == attribution.await_count
+        assert archived.await_count == attribution.await_count
+        if interval > 0:
+            assert attribution.await_count == 1, (
+                "the 900s default must run the heavy group on the first leader "
+                f"tick and skip it on later ticks within the interval; ran "
+                f"{attribution.await_count} times"
+            )
+        else:
+            assert attribution.await_count >= 2, (
+                "diagnostic_scan_interval_seconds=0 must run the heavy group on "
+                f"every tick; ran {attribution.await_count} times"
+            )

@@ -1,6 +1,7 @@
 """SQLAlchemy async engine and session factory (psycopg3 driver)."""
 
 import asyncio
+import os
 from collections.abc import AsyncGenerator
 
 import structlog
@@ -484,7 +485,8 @@ ADDITIVE_MIGRATIONS: tuple[str, ...] = (
     # billing_cost_events is RANGE-partitioned on created_at: a nullable ADD
     # COLUMN on the PARENT is catalogue-only, cascades to every existing
     # partition and is inherited by every future one, so there is no
-    # per-partition DDL. billing_metering_events is not partitioned.
+    # per-partition DDL. billing_metering_events is RANGE-partitioned the same
+    # way since alembic 0064, so a nullable ADD COLUMN cascades here too.
     "ALTER TABLE billing_cost_events ADD COLUMN IF NOT EXISTS project_id UUID",
     "ALTER TABLE billing_metering_events ADD COLUMN IF NOT EXISTS project_id UUID",
     # ⛔ NOT NULL + sentinel on the rollup, and it cannot be nullable: project_id
@@ -744,6 +746,13 @@ ADDITIVE_MIGRATIONS: tuple[str, ...] = (
     # (alembic 0055). Prepaid credit: close_period writes the invoice column
     # and the ledger's drawdown row, so both must exist before the migration
     # has run. Byte-identical to 0055's strings; the truncate guard is 0055's.
+    # --- billing_rollup_daily_state (alembic 0063) ---
+    # Mirrored byte-compatibly with 0063 so a pod booting ahead of the migration
+    # can still record rollup fingerprints (rollup_daily writes this table).
+    "CREATE TABLE IF NOT EXISTS billing_rollup_daily_state ("
+    "bucket_date DATE PRIMARY KEY, "
+    "source_fingerprint VARCHAR(128) NOT NULL, "
+    "rolled_at TIMESTAMPTZ NOT NULL DEFAULT now())",
     "CREATE TABLE IF NOT EXISTS tenant_credit_ledger ("
     "id UUID PRIMARY KEY, "
     "tenant_id UUID NOT NULL, "
@@ -809,22 +818,45 @@ _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
+def _engine_kwargs(settings: Settings) -> dict[str, object]:
+    """SQLAlchemy engine options derived from Settings.
+
+    Extracted so the mapping is unit-testable without opening a connection.
+    Defaults reproduce the previously hard-coded values exactly
+    (pool_size=5, max_overflow=10, pool_timeout=10, connect_timeout=5).
+    """
+    connect_args: dict[str, object] = {
+        "connect_timeout": settings.db_connect_timeout_seconds,
+    }
+    if settings.db_statement_timeout_ms > 0:
+        # libpq `options` is applied by the server to every statement on the
+        # connection from the start. Deliberately NOT a session-level `SET`:
+        # pooled connections are reused, and a SET without RESET would leak
+        # into unrelated requests (see apply_additive_migrations).
+        # ⚠️ The explicit `options` parameter REPLACES the PGOPTIONS environment
+        # variable rather than merging with it (measured; see
+        # tests/test_pgoptions_inheritance.py), so compose on top of whatever
+        # PGOPTIONS is inherited instead of discarding it.
+        inherited = os.environ.get("PGOPTIONS", "").strip()
+        added = f"-c statement_timeout={settings.db_statement_timeout_ms}"
+        connect_args["options"] = f"{inherited} {added}".strip()
+    return {
+        "echo": False,
+        "pool_size": settings.db_pool_size,
+        "max_overflow": settings.db_max_overflow,
+        "pool_pre_ping": True,
+        # Bound pool checkout and connection establishment: an unbounded
+        # checkout makes the 10s readiness probe wait behind a saturated pool.
+        "pool_timeout": settings.db_pool_timeout_seconds,
+        "connect_args": connect_args,
+    }
+
+
 async def init_db(settings: Settings) -> None:
     """Create the async engine and session factory."""
     global _engine, _session_factory  # noqa: PLW0603
 
-    engine_kwargs: dict[str, object] = {
-        "echo": False,
-        "pool_size": 5,
-        "max_overflow": 10,
-        "pool_pre_ping": True,
-        # Bound pool checkout and connection establishment: an unbounded
-        # checkout makes the 10s readiness probe wait behind a saturated pool.
-        "pool_timeout": 10,
-        "connect_args": {"connect_timeout": 5},
-    }
-
-    _engine = create_async_engine(settings.database_url, **engine_kwargs)
+    _engine = create_async_engine(settings.database_url, **_engine_kwargs(settings))
     _session_factory = async_sessionmaker(
         bind=_engine,
         class_=AsyncSession,

@@ -66,35 +66,24 @@ any request path. The two halves reinforce each other: readiness no longer
 evicts the pod for a Redis fault, so the pod stays up to run the probe that
 heals it.
 
-── ⚠️ KNOWN RESIDUAL, deliberately out of scope. IT HAS TWO HALVES ────────
+── THE TWO LOOP RESIDUALS ARE NOW CLOSED ──────────────────────────────────
 A rebuild swaps the module-global `_redis`, so every call site that resolves
 the client per-use through `get_redis()` — every HTTP handler in `routers/`,
-including the `Depends(get_redis)` ones — heals automatically. What does not:
+including the `Depends(get_redis)` ones — heals automatically.
 
-**(a) The background loops hold a boot-captured client.** `main.lifespan`
-resolves `redis_conn` once (main.py:143) and passes that object to
-`run_flush_loop` and `run_rollup_loop`, each of which holds it for the life
-of the process. A rebuild replaces `_redis`; it cannot reach a reference already handed out. Closing this means re-resolving
-through `get_redis()` inside each loop's `while not stop_event.is_set():`.
+**(a) The background loops resolve the live client per iteration.** `lifespan`
+passes `None` to `consume_events`, `run_flush_loop` and `run_rollup_loop`;
+each loop calls `resolve_redis(None)` (i.e. `get_redis()`) on every iteration,
+so a supervised rebuild reaches a long-lived loop too.
 
-**(b) Worse, and found while writing (a): the loops may never START.** The
-whole block is gated `if redis_conn:` (main.py:169) with an
-`else: logger.warning("redis_unavailable_background_tasks_skipped")`
-(main.py:293). So a pod that boots while Redis is down runs NO flush loop, NO
-rollup and NO budget watcher — for its entire life, because
-`init_redis` is never called again. The supervisor below repairs the client;
-it does not un-skip tasks that were never created.
+**(b) The loops start even when Redis was down at boot.** `lifespan` no longer
+gates the task block on `if redis_conn:`: the loops are created regardless,
+and a Redis-less replica waits/retries inside its loop until Redis returns
+(production still crashloops at boot via `_validate_redis_at_boot`).
 
-⚠️ INTERACTION WITH THE READINESS CHANGE, stated plainly so it is not a
-surprise. Before, such a pod 503'd forever and sat out of rotation. Now it is
-Ready and serves HTTP — which is a strict improvement for the request path
-(the durable writes proceed without Redis by design) but it means a pod with no background work stays in
-the endpoints. That is why Redis being unhealthy is NOT silent here: it is
-named in `degraded[]` and WARN-logged on every probe, so the condition is
-alertable rather than invisible. Fixing (a) and (b) properly means
-restructuring `lifespan` to start the loops unconditionally and let each one
-resolve Redis per iteration — a change to four revenue-path modules that
-deserves its own PR and its own tests, not a rider on this one.
+That is why Redis being unhealthy is NOT silent here: it is named in
+`degraded[]` and WARN-logged on every probe, so the condition is alertable
+rather than invisible.
 """
 
 from __future__ import annotations

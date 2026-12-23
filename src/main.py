@@ -53,17 +53,17 @@ logger = structlog.stdlib.get_logger(__name__)
 def _validate_redis_at_boot(settings: Any, redis_conn: Any) -> None:
     """Redis at boot is fatal-in-production, like the leader-election DSN.
 
-    Redis is the source of the cost/metering event streams AND the sink for every
-    background loop (consumer, flush, rollup, budget-watcher, quota resync) — all
-    created ONLY inside ``if redis_conn:`` in :func:`lifespan`, once, at boot. If
-    Redis is briefly unavailable during startup those loops are never created for
-    the process lifetime, yet :func:`readiness` re-pings Redis live and flips to
-    Ready once it recovers → the pod takes traffic while cost/metering events pile
-    up unconsumed (silent under-billing) until someone restarts it.
+    Redis is the source of the cost/metering event streams AND the sink for the
+    consumer/flush loops. Every background loop now starts regardless of Redis
+    and resolves the live client through ``resolve_redis`` on every iteration
+    (a Redis-less replica sleeps/retries instead of permanently skipping its
+    tasks), so a Redis hiccup at boot no longer costs the process its loops.
 
-    In ``production`` this must crashloop so k8s retries and the pod self-heals
-    when Redis returns. Dev/test/CI legitimately boot without Redis, so there it
-    only logs CRITICAL and keeps going (the loops are skipped, as before).
+    In ``production`` this still crashloops so k8s retries and the pod comes up
+    with a live Redis connection instead of polling for one it may never get
+    (and so its Ready state never masks an unconsumed stream). Dev/test/CI
+    legitimately boot without Redis: it only logs CRITICAL and keeps going,
+    with the background loops running and waiting for Redis.
     """
     if redis_conn is not None:
         return
@@ -326,174 +326,177 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
     else:
         logger.info("app_registry_refresh_disabled")
 
-    if redis_conn:
-        from db import get_session_factory
-        from services.aggregator import run_flush_loop, run_rollup_loop
-        from services.consumer import consume_events
+    # ⚠️ THE BACKGROUND LOOPS START WHETHER OR NOT REDIS WAS REACHABLE AT BOOT.
+    # This block used to sit inside ``if redis_conn:``, so a non-production pod
+    # that booted while Redis was briefly down never created its flush, rollup,
+    # consumer or watcher loops — and because ``init_redis`` is only called
+    # here, they stayed dead for the process lifetime even after Redis came
+    # back. Every loop accepts ``redis_conn=None`` and resolves the live client
+    # through ``resolve_redis`` on each iteration: a Redis-less replica simply
+    # waits/retries instead of permanently skipping its work. Production still
+    # crashloops in ``_validate_redis_at_boot`` above, so its behaviour is
+    # unchanged.
+    from db import get_session_factory
+    from services.aggregator import run_flush_loop, run_rollup_loop
+    from services.consumer import consume_events
 
-        session_factory = get_session_factory()
+    session_factory = get_session_factory()
 
-        # consumer_enabled gates the stream consumer (Phase 2 read-only deploy
-        # must NOT join the shared "metering-service" group while the live
-        # metering consumer still owns it — that would split the event stream).
-        if settings.consumer_enabled:
-            # HA multi-consumer, inbox-deduped (per-pod consumer name). The
-            # consumer runs on EVERY replica — it does NOT use leader election.
-            # Exactly-once is guaranteed downstream by the idempotency inbox
-            # (processed_cost_messages, INSERT ... ON CONFLICT DO NOTHING in the
-            # persist tx) + the FIX A2 XAUTOCLAIM PEL-reclaim, so leader-gating
-            # was only an optimization to avoid two replicas sharing one consumer
-            # name. consume_events instead derives a per-pod-unique consumer name
-            # from $HOSTNAME (the K8s pod name), so the two replicas are distinct
-            # consumers in the group and the stream is split between them.
-            #
-            # (This decouples the cost consumer from the rollup/watcher loops'
-            # Postgres advisory-lock election: the consumer does not depend on
-            # that election being healthy.)
-            # Pass None, not the boot-time client: the loop resolves the live
-            # client through get_redis() on every iteration, so a supervised
-            # client rebuild heals the consumer instead of leaving it on the
-            # dead object for the process lifetime.
-            tasks.append(
-                asyncio.create_task(
-                    consume_events(
-                        None,
-                        settings,
-                        event_buffer,
-                        cost_buffer,
-                        stop_event,
-                    ),
-                    name="consumer",
-                )
-            )
-        else:
-            logger.warning("consumer_disabled_read_only_mode")
-        tasks.append(
-            asyncio.create_task(
-                run_flush_loop(
-                    settings, session_factory, None, event_buffer, cost_buffer, stop_event
-                ),
-                name="flush",
-            )
-        )
-        # Fail LOUD and EARLY on a bad leader-election DSN — see
-        # _validate_leader_election. Must run BEFORE the loops below are
-        # create_task'd, because a ValueError inside one of them dies silently.
-        _validate_leader_election(settings)
-
-        tasks.append(
-            asyncio.create_task(
-                run_rollup_loop(settings, session_factory, stop_event, None),
-                name="rollup",
-            )
-        )
-        # T1.6 budget overage watcher — own leader-elected loop so it can
-        # run on a different replica from the rollup leader. Gated by
-        # consumer_enabled so the Phase 2 read-only deploy does not re-fire
-        # overage webhooks the live metering watcher already sent.
-        if settings.consumer_enabled:
-            from services.budget_watcher import run_watcher_loop
-
-            tasks.append(
-                asyncio.create_task(
-                    run_watcher_loop(settings, session_factory, stop_event),
-                    name="budget_watcher",
-                )
-            )
-        # Monthly invoice-close loop — own leader-elected lock (INVOICE_LOCK_KEY)
-        # so it can run on a different replica from the rollup and watcher
-        # leaders. Gated on invoice_close_enabled, default False: closing a
-        # period draws from a gapless invoice-number counter, so a buggy loop
-        # must not be armed by default — see Settings.invoice_close_enabled.
-        # DSN validity for this lock was already proven above by
-        # _validate_leader_election, shared with the other leader-elected loops.
-        # Published UNCONDITIONALLY, outside the `if` on purpose: the lag
-        # gauges are module-level and are exported at 0 on every replica by
-        # the side-effect import at the top of this file, armed or not. The
-        # gitops rule BillingInvoiceCloseBehindSchedule ANDs on this series
-        # being 1, so a 0 here is what stops it firing forever against a
-        # deliberately-disabled loop. Setting it inside the `if` would make
-        # "flag is false" indistinguishable from "this line never ran".
-        _metrics.invoice_close_enabled.set(1 if settings.invoice_close_enabled else 0)
-        if settings.invoice_close_enabled:
-            from services.invoice_closer import run_invoice_close_loop
-
-            tasks.append(
-                asyncio.create_task(
-                    run_invoice_close_loop(settings, session_factory, stop_event),
-                    name="invoice_close",
-                )
-            )
-        # Licence↔budget reconcile — own leader-elected lock
-        # (LICENCE_BUDGET_RECONCILE_LOCK_KEY) so it can run on a different
-        # replica from the loops above. This is the only CLOSED-LOOP guard that
-        # a budget behind a revoked licence stops being spendable: the
-        # push-side teardown in licenses#192 fires only on an explicit
-        # POST /license/revoke, while the nightly reap_expired_licences CronJob
-        # mints status='revoked' rows with a direct DB write that structurally
-        # cannot reach it.
+    # consumer_enabled gates the stream consumer (Phase 2 read-only deploy
+    # must NOT join the shared "metering-service" group while the live
+    # metering consumer still owns it — that would split the event stream).
+    if settings.consumer_enabled:
+        # HA multi-consumer, inbox-deduped (per-pod consumer name). The
+        # consumer runs on EVERY replica — it does NOT use leader election.
+        # Exactly-once is guaranteed downstream by the idempotency inbox
+        # (processed_cost_messages, INSERT ... ON CONFLICT DO NOTHING in the
+        # persist tx) + the FIX A2 XAUTOCLAIM PEL-reclaim, so leader-gating
+        # was only an optimization to avoid two replicas sharing one consumer
+        # name. consume_events instead derives a per-pod-unique consumer name
+        # from $HOSTNAME (the K8s pod name), so the two replicas are distinct
+        # consumers in the group and the stream is split between them.
         #
-        # Published UNCONDITIONALLY, outside the `if`, for the same reason as
-        # invoice_close_enabled above: the gauges are module-level and are
-        # exported on every replica whether or not the loop is armed, so an
-        # alert can distinguish "deliberately disabled" from "this line never
-        # ran". Without this a disarmed loop and a dead one look identical.
-        _metrics.licence_budget_reconcile_enabled.set(
-            1 if settings.licence_budget_reconcile_enabled else 0
-        )
-        _metrics.licence_budget_reconcile_deactivate_enabled.set(
-            1 if settings.licence_budget_reconcile_deactivate_enabled else 0
-        )
-        if settings.licence_budget_reconcile_enabled:
-            from services.licence_budget_reconcile import run_licence_budget_reconcile_loop
-
-            tasks.append(
-                asyncio.create_task(
-                    run_licence_budget_reconcile_loop(
-                        settings,
-                        session_factory,
-                        application.state.service_token_provider,
-                        stop_event,
-                    ),
-                    name="licence_budget_reconcile",
-                )
+        # (This decouples the cost consumer from the rollup/watcher loops'
+        # Postgres advisory-lock election: the consumer does not depend on
+        # that election being healthy.)
+        # Pass None, not the boot-time client: the loop resolves the live
+        # client through get_redis() on every iteration, so a supervised
+        # client rebuild heals the consumer instead of leaving it on the
+        # dead object for the process lifetime — and a Redis-less boot starts
+        # retrying instead of never creating the task.
+        tasks.append(
+            asyncio.create_task(
+                consume_events(
+                    None,
+                    settings,
+                    event_buffer,
+                    cost_buffer,
+                    stop_event,
+                ),
+                name="consumer",
             )
-        # request_quota_config value repair — own leader-elected lock
-        # (QUOTA_CONFIG_SYNC_LOCK_KEY); first tick at startup. See
-        # services/quota_config_sync.py for what it may and may not write.
-        if settings.quota_config_sync_enabled:
-            from services.quota_config_sync import run_quota_config_sync_loop
-
-            tasks.append(
-                asyncio.create_task(
-                    run_quota_config_sync_loop(
-                        settings,
-                        session_factory,
-                        application.state.service_token_provider,
-                        stop_event,
-                    ),
-                    name="quota_config_sync",
-                )
-            )
-        # The early tasks above already carry the callback; adding it twice
-        # would log a task's death twice.
-        for task in tasks:
-            if task not in early_tasks:
-                task.add_done_callback(_log_task_death)
-        # Explicit on BOTH paths. The healthy case must publish a real 0
-        # rather than rely on a default, so an all-clear is always something
-        # this code actually asserted.
-        _metrics.background_tasks_skipped.set(0)
-        logger.info("background_tasks_started", count=len(tasks))
+        )
     else:
-        # A WARN here is not a control — it fires once, into a log nobody
-        # alerts on, that a LOG_LEVEL change deletes. The gauge is the control:
-        # this pod runs no flush loop, no rollup, no quota resync and no budget
-        # watcher for its entire life, because init_redis is never called
-        # again. It stays Ready and serves HTTP on purpose (see readiness), so
-        # nothing else in the system reports this.
-        _metrics.background_tasks_skipped.set(1)
-        logger.warning("redis_unavailable_background_tasks_skipped")
+        logger.warning("consumer_disabled_read_only_mode")
+    tasks.append(
+        asyncio.create_task(
+            run_flush_loop(settings, session_factory, None, event_buffer, cost_buffer, stop_event),
+            name="flush",
+        )
+    )
+    # Fail LOUD and EARLY on a bad leader-election DSN — see
+    # _validate_leader_election. Must run BEFORE the loops below are
+    # create_task'd, because a ValueError inside one of them dies silently.
+    _validate_leader_election(settings)
+
+    tasks.append(
+        asyncio.create_task(
+            run_rollup_loop(settings, session_factory, stop_event, None),
+            name="rollup",
+        )
+    )
+    # T1.6 budget overage watcher — own leader-elected loop so it can
+    # run on a different replica from the rollup leader. Gated by
+    # consumer_enabled so the Phase 2 read-only deploy does not re-fire
+    # overage webhooks the live metering watcher already sent.
+    if settings.consumer_enabled:
+        from services.budget_watcher import run_watcher_loop
+
+        tasks.append(
+            asyncio.create_task(
+                run_watcher_loop(settings, session_factory, stop_event),
+                name="budget_watcher",
+            )
+        )
+    # Monthly invoice-close loop — own leader-elected lock (INVOICE_LOCK_KEY)
+    # so it can run on a different replica from the rollup and watcher
+    # leaders. Gated on invoice_close_enabled, default False: closing a
+    # period draws from a gapless invoice-number counter, so a buggy loop
+    # must not be armed by default — see Settings.invoice_close_enabled.
+    # DSN validity for this lock was already proven above by
+    # _validate_leader_election, shared with the other leader-elected loops.
+    # Published UNCONDITIONALLY, outside the `if` on purpose: the lag
+    # gauges are module-level and are exported at 0 on every replica by
+    # the side-effect import at the top of this file, armed or not. The
+    # gitops rule BillingInvoiceCloseBehindSchedule ANDs on this series
+    # being 1, so a 0 here is what stops it firing forever against a
+    # deliberately-disabled loop. Setting it inside the `if` would make
+    # "flag is false" indistinguishable from "this line never ran".
+    _metrics.invoice_close_enabled.set(1 if settings.invoice_close_enabled else 0)
+    if settings.invoice_close_enabled:
+        from services.invoice_closer import run_invoice_close_loop
+
+        tasks.append(
+            asyncio.create_task(
+                run_invoice_close_loop(settings, session_factory, stop_event),
+                name="invoice_close",
+            )
+        )
+    # Licence↔budget reconcile — own leader-elected lock
+    # (LICENCE_BUDGET_RECONCILE_LOCK_KEY) so it can run on a different
+    # replica from the loops above. This is the only CLOSED-LOOP guard that
+    # a budget behind a revoked licence stops being spendable: the
+    # push-side teardown in licenses#192 fires only on an explicit
+    # POST /license/revoke, while the nightly reap_expired_licences CronJob
+    # mints status='revoked' rows with a direct DB write that structurally
+    # cannot reach it.
+    #
+    # Published UNCONDITIONALLY, outside the `if`, for the same reason as
+    # invoice_close_enabled above: the gauges are module-level and are
+    # exported on every replica whether or not the loop is armed, so an
+    # alert can distinguish "deliberately disabled" from "this line never
+    # ran". Without this a disarmed loop and a dead one look identical.
+    _metrics.licence_budget_reconcile_enabled.set(
+        1 if settings.licence_budget_reconcile_enabled else 0
+    )
+    _metrics.licence_budget_reconcile_deactivate_enabled.set(
+        1 if settings.licence_budget_reconcile_deactivate_enabled else 0
+    )
+    if settings.licence_budget_reconcile_enabled:
+        from services.licence_budget_reconcile import run_licence_budget_reconcile_loop
+
+        tasks.append(
+            asyncio.create_task(
+                run_licence_budget_reconcile_loop(
+                    settings,
+                    session_factory,
+                    application.state.service_token_provider,
+                    stop_event,
+                ),
+                name="licence_budget_reconcile",
+            )
+        )
+    # request_quota_config value repair — own leader-elected lock
+    # (QUOTA_CONFIG_SYNC_LOCK_KEY); first tick at startup. See
+    # services/quota_config_sync.py for what it may and may not write.
+    if settings.quota_config_sync_enabled:
+        from services.quota_config_sync import run_quota_config_sync_loop
+
+        tasks.append(
+            asyncio.create_task(
+                run_quota_config_sync_loop(
+                    settings,
+                    session_factory,
+                    application.state.service_token_provider,
+                    stop_event,
+                ),
+                name="quota_config_sync",
+            )
+        )
+    # The early tasks above already carry the callback; adding it twice
+    # would log a task's death twice.
+    for task in tasks:
+        if task not in early_tasks:
+            task.add_done_callback(_log_task_death)
+    # Explicit after the tasks exist: the gauge is initialised to 1 so "lifespan
+    # never reached this point" cannot present as healthy, and the healthy path
+    # must publish a real 0 rather than rely on a default.
+    _metrics.background_tasks_skipped.set(0)
+    logger.info(
+        "background_tasks_started",
+        count=len(tasks),
+        redis_available=redis_conn is not None,
+    )
 
     yield
 

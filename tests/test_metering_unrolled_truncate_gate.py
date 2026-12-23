@@ -303,8 +303,11 @@ def test_0019s_docstring_no_longer_claims_the_gap_is_separately_tracked() -> Non
 @pytest.mark.parametrize(
     ("relation", "expected_relkind", "expect_children"),
     [
-        # THE SUBJECT. 0023 attaches the state gate to this relation only.
-        ("billing_metering_events", "r", False),
+        # THE SUBJECT. 0023 attached the state gate to the plain table; alembic
+        # 0064 converted it to monthly RANGE partitions and the minting function
+        # attaches the gate (and the other three statement triggers) to every
+        # child explicitly.
+        ("billing_metering_events", "p", True),
         # ⭐ THE CONTROL, AND IT IS THE WHOLE REASON THIS TEST MOVED OFF
         # ``db_engine``. billing_cost_events IS range-partitioned — but only by
         # the migration chain, never by the model — so an oracle that cannot
@@ -324,10 +327,11 @@ def test_partitioning_is_read_from_the_alembic_built_schema(
 
     Postgres does NOT clone statement-level TRUNCATE triggers to partitions: a
     raw ``CREATE TABLE ... PARTITION OF`` inherits none. ``billing_cost_events``
-    is partitioned and that is exactly why 0019 had to extend the
-    partition-minting function. ``billing_metering_events`` is an ordinary table
-    today, so this control attaches to one relation — a simplification that is
-    only valid while this assertion holds.
+    is partitioned and that is why 0019 had to extend its partition-minting
+    function; ``billing_metering_events`` has been partitioned the same way
+    since alembic 0064, and ``create_metering_events_partition_for`` attaches
+    the four statement triggers to every minted child. This test pins the
+    relkind so a schema change cannot quietly un-partition it.
 
     ⚠️ **CORRECTED 2026-09-08 — the version of this test that shipped in the
     first push of this PR COULD NOT FAIL for that reason.** It read
@@ -377,13 +381,11 @@ def test_partitioning_is_read_from_the_alembic_built_schema(
 
     assert relkind == expected_relkind, (
         f"{relation} relkind is {relkind!r}, expected {expected_relkind!r}. "
-        "If this is billing_metering_events it is no longer an ordinary table: alembic "
-        "0023 attaches the state gate to the parent only, statement-level TRUNCATE "
-        "triggers are NOT inherited by partitions, so every child now needs "
-        "billing_unrolled_metering_truncate_guard_trg attached explicitly and whatever "
-        "mints the partitions must attach it too. If this is billing_cost_events the "
-        "CONTROL has broken: this oracle can no longer distinguish a partitioned table "
-        "from an ordinary one, so its verdict on the metering row is worthless."
+        "If this is billing_metering_events, the expected shape is the monthly "
+        "RANGE-partitioned parent created by alembic 0064. If this is "
+        "billing_cost_events the CONTROL has broken: this oracle can no longer "
+        "distinguish a partitioned table from an ordinary one, so its verdict on "
+        "the metering row is worthless."
     )
     assert (children > 0) is expect_children, (
         f"{relation} has {children} partitions, expected "
@@ -454,6 +456,50 @@ def test_the_gate_trigger_is_attached_in_the_alembic_built_schema(
     )
     # Additive: the intent gate from 0017/0018 must survive 0023.
     assert "billing_truncate_guard_trg" in names
+
+    # Every child partition minted by 0064 must carry all four statement
+    # triggers: Postgres does not clone statement-level TRUNCATE triggers to
+    # partitions, so an ungated child is a hole in exactly the place the
+    # 2026-09-05 truncation landed.
+    expected = {
+        "billing_delete_audit_trg",
+        "billing_truncate_audit_trg",
+        "billing_truncate_guard_trg",
+        mg.METERING_GATE_TRIGGER,
+    }
+    eng = sa.create_engine(alembic_built_db, future=True)
+    try:
+        with eng.connect() as conn:
+            children = [
+                r[0]
+                for r in conn.execute(
+                    sa.text(
+                        "SELECT c.relname FROM pg_inherits i "
+                        "  JOIN pg_class c ON c.oid = i.inhrelid "
+                        " WHERE i.inhparent = 'billing_metering_events'::regclass"
+                    )
+                ).all()
+            ]
+            assert children, "billing_metering_events has no partitions after 0064"
+            for child in children:
+                child_triggers = {
+                    r[0]
+                    for r in conn.execute(
+                        sa.text(
+                            "SELECT t.tgname FROM pg_trigger t "
+                            "  JOIN pg_class c ON c.oid = t.tgrelid "
+                            " WHERE NOT t.tgisinternal AND c.relname = :rel"
+                        ),
+                        {"rel": child},
+                    ).all()
+                }
+                missing = expected - child_triggers
+                assert not missing, (
+                    f"partition {child} is missing triggers {sorted(missing)}; "
+                    "statement-level triggers are not inherited by partitions"
+                )
+    finally:
+        eng.dispose()
 
 
 @pytest.mark.asyncio

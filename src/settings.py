@@ -116,6 +116,48 @@ class Settings(BaseSettings):
         default="postgresql+psycopg://billing_user:password@db.example.com:6432/billing",  # pragma: allowlist secret
         description="PostgreSQL connection string (psycopg3 driver)",
     )
+    # ── Connection pool and per-statement bound ─────────────────────────────
+    # These were hard-coded in ``db.init_db``. Same defaults, now configurable
+    # per deployment: a replica's concurrency and the longest query it may hold
+    # a connection for are capacity knobs, not constants.
+    db_pool_size: int = Field(
+        default=5,
+        ge=1,
+        description=(
+            "SQLAlchemy pool size per process (pool_size). Default 5 matches the "
+            "historical hard-coded value. Each replica opens its own pool."
+        ),
+    )
+    db_max_overflow: int = Field(
+        default=10,
+        ge=0,
+        description="Extra connections above db_pool_size allowed before checkout waits.",
+    )
+    db_pool_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        description=(
+            "Seconds a caller waits for a pooled connection before failing. An "
+            "unbounded checkout makes the 10s readiness probe wait behind a "
+            "saturated pool."
+        ),
+    )
+    db_connect_timeout_seconds: int = Field(
+        default=5,
+        ge=1,
+        description="libpq connect_timeout in seconds for establishing a new connection.",
+    )
+    db_statement_timeout_ms: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Per-connection PostgreSQL statement_timeout in milliseconds applied "
+            "via libpq options to every connection from this pool. 0 (default) "
+            "leaves the server default in place. Never applied with a session-level "
+            "SET: pooled connections are reused, and a SET without RESET would leak "
+            "into unrelated requests (see db.apply_additive_migrations)."
+        ),
+    )
     # Leader election (T1.2) needs a DIRECT postgres connection — pgbouncer
     # txn-mode would lose the session-level advisory lock between checkouts.
     # Production: leave as None; the loop derives one from database_url via
@@ -332,6 +374,20 @@ class Settings(BaseSettings):
     rollup_interval_seconds: float = Field(
         default=300.0, description="Seconds between hourly rollups"
     )
+    diagnostic_scan_interval_seconds: float = Field(
+        default=900.0,
+        ge=0,
+        description=(
+            "Minimum seconds between the heavy diagnostic scans on the rollup "
+            "leader tick: attribution audit, tenant-id divergence audit, emitter "
+            "freshness, unregistered-tenant spend and archived-tenant spend. "
+            "0 runs them every tick. The 900s default is half the 1800s "
+            "`billing:attribution_audit:fresh` window the Prometheus rules gate "
+            "on, and far below the 24h emitter-silence ledger guard. The cheap "
+            "every-tick scans (metering hourly lag, ledger guard, oldest "
+            "cost-event age) are not throttled. A new leader scans immediately."
+        ),
+    )
     leader_retry_interval_seconds: float = Field(
         default=15.0,
         description=(
@@ -385,6 +441,16 @@ class Settings(BaseSettings):
             "partitions (cost_events is monthly RANGE-partitioned; an INSERT "
             "with no covering partition hard-fails). 0012 documented a gitops "
             "cron for this that was never built. 3 keeps a rolling runway."
+        ),
+    )
+    metering_partition_months_ahead: int = Field(
+        default=3,
+        ge=0,
+        description=(
+            "How many months ahead the rollup loop pre-creates "
+            "billing_metering_events partitions (alembic 0064). Same runway "
+            "semantics as cost_partition_months_ahead: an INSERT into a month "
+            "with no partition hard-fails."
         ),
     )
     daily_reconcile_days: int = Field(

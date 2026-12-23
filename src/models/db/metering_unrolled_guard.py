@@ -19,8 +19,9 @@ nothing else. Measured on the production primary (worker4) before this change::
                               (no state gate)
 
 All 12 cost partitions carry the intent, state and TRUNCATE-audit triggers;
-``billing_metering_events`` is ``relkind = 'r'`` — an ordinary table, not
-partitioned — so this control attaches to exactly one relation.
+``billing_metering_events`` was ``relkind = 'r'`` — an ordinary table, not
+partitioned — when this control was written (alembic 0064 later partitioned
+it; see PARTITIONING below).
 
 WHY 0019's FUNCTION COULD NOT SIMPLY BE ATTACHED HERE
 -----------------------------------------------------
@@ -146,17 +147,17 @@ outside the database.
 
 PARTITIONING
 ------------
-``billing_metering_events`` is NOT partitioned (``pg_class.relkind = 'r'``,
-measured on the production primary; only ``billing_cost_events`` is ``'p'``), so
-there is no partition-minting function to extend and no children to attach to —
-0019's whole ``ATTACH_GATE_TO_EXISTING_PARTITIONS_DDL`` /
-``PARTITION_FN_WITH_GATE_DDL`` machinery has no counterpart here. ⛔ That is a
-fact about today's schema, not a property of the design: Postgres does NOT clone
-statement-level TRUNCATE triggers to partitions, so the day this table is
-range-partitioned, every child needs the trigger attached explicitly or the
-control acquires a hole in exactly the place the 2026-09-05 statement landed.
-``test_metering_events_is_not_partitioned`` fails the moment that changes, and
-its message says what to add.
+``billing_metering_events`` is monthly RANGE-partitioned on ``created_at`` since
+alembic 0064 (``relkind = 'p'``), mirroring ``billing_cost_events``. Postgres
+does NOT clone statement-level TRUNCATE triggers to partitions, so every child
+needs the guard triggers attached explicitly — otherwise the control acquires a
+hole in exactly the place the 2026-09-05 statement landed.
+:func:`create_metering_events_partition_for` is the one minting path: it
+creates the partition AND attaches all four statement triggers (delete audit,
+truncate audit, intent guard, and this module's state guard) to it, exactly as
+``create_cost_events_partition_for`` does for the cost ledger. The create_all
+test schema is not partitioned (create_all cannot emit PARTITION BY), where the
+gate attaches to the plain table only.
 
 WHY A DATABASE TRIGGER
 ----------------------
@@ -423,16 +424,103 @@ $do$;
 """
 
 
-#: The whole control, in application order. Alembic 0023 executes exactly this.
+#: Partition-minting function for ``billing_metering_events`` (alembic 0064).
+#:
+#: Mirrors ``create_cost_events_partition_for`` (alembic 0061): explicit UTC
+#: month bounds, idempotent CREATE TABLE ... PARTITION OF, and every minted
+#: partition carries its own copy of the four statement triggers — delete audit,
+#: truncate audit, 0017's intent guard and 0023's metering state gate. Postgres
+#: does NOT clone statement-level TRUNCATE triggers to partitions, so a minted
+#: partition without these is a hole in the control in the place the 2026-09-05
+#: statement landed.
+METERING_EVENTS_PARTITION_FN_DDL = r"""
+CREATE OR REPLACE FUNCTION public.create_metering_events_partition_for(p_year integer, p_month integer)
+ RETURNS text
+ LANGUAGE plpgsql
+AS $function$
+        DECLARE
+            partition_name TEXT;
+            from_date TEXT;
+            to_date TEXT;
+            next_year integer;
+            next_month integer;
+        BEGIN
+            partition_name := format('billing_metering_events_%s_%s',
+                lpad(p_year::text, 4, '0'),
+                lpad(p_month::text, 2, '0'));
+            next_year := CASE WHEN p_month = 12 THEN p_year + 1 ELSE p_year END;
+            next_month := CASE WHEN p_month = 12 THEN 1 ELSE p_month + 1 END;
+            -- Explicit UTC bounds: unqualified timestamps are interpreted in the
+            -- session TimeZone (Europe/Amsterdam in production), which shifts
+            -- the bounds into an overlap with the previous partition.
+            from_date := format('%s-%s-01 00:00:00+00',
+                lpad(p_year::text, 4, '0'),
+                lpad(p_month::text, 2, '0'));
+            to_date := format('%s-%s-01 00:00:00+00',
+                lpad(next_year::text, 4, '0'),
+                lpad(next_month::text, 2, '0'));
+
+            EXECUTE format(
+                'CREATE TABLE IF NOT EXISTS %I PARTITION OF billing_metering_events
+                 FOR VALUES FROM (%L) TO (%L)',
+                partition_name, from_date, to_date
+            );
+
+            EXECUTE format(
+                'DROP TRIGGER IF EXISTS billing_delete_audit_trg ON public.%I',
+                partition_name);
+            EXECUTE format(
+                'CREATE TRIGGER billing_delete_audit_trg AFTER DELETE ON public.%I '
+                'REFERENCING OLD TABLE AS deleted FOR EACH STATEMENT '
+                'EXECUTE FUNCTION public.billing_audit_deleted_rows()',
+                partition_name);
+            EXECUTE format(
+                'DROP TRIGGER IF EXISTS billing_truncate_audit_trg ON public.%I',
+                partition_name);
+            EXECUTE format(
+                'CREATE TRIGGER billing_truncate_audit_trg AFTER TRUNCATE ON public.%I '
+                'FOR EACH STATEMENT EXECUTE FUNCTION public.billing_audit_deleted_rows()',
+                partition_name);
+            EXECUTE format(
+                'DROP TRIGGER IF EXISTS billing_truncate_guard_trg ON public.%I',
+                partition_name);
+            EXECUTE format(
+                'CREATE TRIGGER billing_truncate_guard_trg BEFORE TRUNCATE ON public.%I '
+                'FOR EACH STATEMENT EXECUTE FUNCTION public.billing_forbid_truncate()',
+                partition_name);
+            EXECUTE format(
+                'DROP TRIGGER IF EXISTS billing_unrolled_metering_truncate_guard_trg '
+                'ON public.%I',
+                partition_name);
+            EXECUTE format(
+                'CREATE TRIGGER billing_unrolled_metering_truncate_guard_trg '
+                'BEFORE TRUNCATE ON public.%I FOR EACH STATEMENT '
+                'EXECUTE FUNCTION public.billing_forbid_unrolled_metering_truncate()',
+                partition_name);
+
+            RETURN partition_name;
+        END
+        $function$;
+"""
+
+#: The whole control, in application order. Alembic 0023 executes exactly this
+#: tuple and a test pins it byte-identical to the migration's frozen copy — do
+#: NOT add statements here; the partition-minting DDL rides in its own tuple.
 METERING_UNROLLED_GUARD_DDL: tuple[str, ...] = (
     METERING_UNROLLED_GUARD_FUNCTION_DDL,
     _metering_gate_attach_ddl("billing_metering_events"),
     ATTACH_METERING_GATE_TO_EXISTING_PARTITIONS_DDL,
 )
 
+#: Installed by the create_all hook alongside METERING_UNROLLED_GUARD_DDL: the
+#: metering partition-minting function (alembic 0064 installs the same body).
+#: Inert in the non-partitioned create_all test schema until a partitioned
+#: parent exists.
+METERING_PARTITION_DDL: tuple[str, ...] = (METERING_EVENTS_PARTITION_FN_DDL,)
+
 
 def _arm(target, connection, **kw) -> None:  # noqa: ANN001, ARG001
-    for stmt in METERING_UNROLLED_GUARD_DDL:
+    for stmt in METERING_UNROLLED_GUARD_DDL + METERING_PARTITION_DDL:
         # Same driver-boundary escaping as delete_audit._arm, truncate_guard._arm
         # and unrolled_guard._arm: psycopg3 reads "%" in a driver-level statement
         # as a placeholder and this DDL is full of plpgsql format() specifiers.
@@ -446,9 +534,9 @@ def _arm(target, connection, **kw) -> None:  # noqa: ANN001, ARG001
 # create_all rather than alembic, so without this the gate would exist only in
 # the migration and every test of it would be vacuous.
 #
-# ⚠️ Unlike unrolled_guard this module replaces NO other module's function --
-# billing_metering_events has no partition-minting function -- so it carries no
+# ⚠️ Unlike unrolled_guard this module replaces NO other module's function (the
+# metering partition-minting function is its own name), so it carries no
 # import-order constraint of its own. It is still imported after unrolled_guard
-# in ``models/db/__init__``, purely so the three truncate controls read in the
-# order they were added.
+# in ``models/db/__init__``, purely so the truncate controls read in the order
+# they were added.
 event.listen(MeteringEvent.__table__, "after_create", _arm)

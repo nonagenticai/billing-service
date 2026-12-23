@@ -151,10 +151,13 @@ class MeteringEvent(Base):
     # exists nowhere; ``event_ts = created_at`` would restate ingest time as event
     # time under a column that promises otherwise.
     #
-    # ⚠️ UNLIKE ``CostEvent``, this table is NOT partitioned (``relkind = 'r'`` —
-    # measured and recorded in alembic 0023), so ``created_at`` is not a partition
-    # key here and retention is a row DELETE (``cleanup_old_events``). Nothing
-    # about this column changes that.
+    # ⚠️ Since alembic 0064 this table is monthly RANGE-partitioned on
+    # ``created_at`` exactly like ``CostEvent`` (the ORM model cannot express
+    # PARTITION BY, so the ``create_all`` test schema is a plain table and the
+    # alembic chain builds the partitioned parent + partitions). Retention is
+    # partition-native in production (``drop_old_metering_event_partitions``;
+    # ``cleanup_old_events`` falls back to a batched row DELETE only on the
+    # non-partitioned schema).
     event_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow

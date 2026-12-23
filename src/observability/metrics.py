@@ -1988,40 +1988,31 @@ audit_last_success_timestamp_seconds = Gauge(
     "may only be believed while this timestamp is recent. Written last and only "
     "on success, so a partial pass can never present itself as fresh.",
 )
-# Did this replica start with its background tasks at all?
+# Did this replica start its background tasks at all?
 #
-# `main.lifespan` gates the WHOLE background block on `if redis_conn:`
-# (main.py:169) and otherwise logs `redis_unavailable_background_tasks_skipped`
-# and moves on. `init_redis` is called exactly once, so a pod that BOOTS while
-# Redis is down runs no flush loop, no rollup, no quota resync and no budget
-# watcher for its entire life. The Redis supervisor in `redis_client` repairs
-# the client underneath a loop that already exists; it cannot un-skip a task
-# that was never created.
-#
-# That condition used to be observable only as a single WARN line at startup —
-# a log nobody alerts on, that a LOG_LEVEL change deletes outright. A log line
-# is not a control. This gauge is, and it is per-pod: prometheus_client exports
-# it from the scraped process, so two replicas in different states are two
-# series distinguished by the scrape target, with no pod label of our own to go
-# stale on a dead pod.
+# `main.lifespan` creates the flush, rollup, consumer, budget-watcher and other
+# loops on EVERY boot, including when Redis is unreachable at boot: each loop
+# resolves the live Redis client per iteration and retries/waits until it is
+# available (a Redis-less pod is no longer left with zero background workers for
+# its whole life because `init_redis` is only called once). The gauge therefore
+# reads 0 once the tasks have been created, and 1 only when lifespan never got
+# as far as creating them.
 #
 # ⚠️ INITIALISED TO 1, NOT 0, AND THAT IS THE POINT. An unlabelled Gauge
 # exports its value from creation, so it can never be ABSENT the way a labelled
 # Counter can — but a 0 default would trade one indistinguishability for a
 # worse one: a process that died, hung, or was killed before `lifespan` reached
-# the branch would export a confident "0, tasks running". Starting at 1 means
-# the series reads "not started" until something has actually started them, so
-# the only way to publish an all-clear is to run the code that earns it.
-# `lifespan` then sets it explicitly on BOTH paths.
+# the task block would export a confident "0, tasks running". Starting at 1
+# means the series reads "not started" until something has actually started
+# them, so the only way to publish an all-clear is to run the code that earns it.
 background_tasks_skipped = Gauge(
     "billing_background_tasks_skipped",
-    "1 on a replica that started WITHOUT its background tasks (flush, rollup, "
-    "quota resync, budget watcher) because Redis was down at boot; 0 once they "
-    "have been created. Set explicitly on both paths in lifespan, and 1 before "
-    "lifespan runs so 'never got there' cannot present as healthy. Such a pod "
-    "still serves HTTP and is deliberately kept Ready (see main.readiness), so "
-    "this gauge — not readiness — is what says its background work is missing. "
-    "Alert on max_over_time(...) == 1: it never self-heals without a restart.",
+    "1 on a replica that has not created its background tasks (flush, rollup, "
+    "consumer, budget watcher, ...) — either before lifespan runs or because "
+    "startup died before reaching the task block; 0 once they have been created. "
+    "Lifespan sets it explicitly on both Redis-up and Redis-down boots: the loops "
+    "start even when Redis is unavailable and resolve the live client per "
+    "iteration.",
 )
 background_tasks_skipped.set(1)
 
