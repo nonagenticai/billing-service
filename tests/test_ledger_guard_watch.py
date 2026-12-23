@@ -261,12 +261,13 @@ async def test_no_acknowledged_mark_warns_on_every_truncate_ever(db_session_fact
 
 
 @pytest.mark.unit
-def test_the_default_mark_covers_both_known_incidents_and_nothing_later() -> None:
+def test_the_default_mark_covers_all_three_known_incidents_and_nothing_later() -> None:
     from datetime import UTC, datetime
 
     from settings import Settings
 
     mark = Settings.model_fields["ledger_truncate_acknowledged_through"].default
-    # The last known TRUNCATE row (measured in prod billing_delete_audit) is
-    # 2026-09-17 17:18:12.655017Z; anything later must still warn.
-    assert mark == datetime(2026, 9, 17, 17, 18, 12, 655017, tzinfo=UTC)
+    # The last known TRUNCATE row (measured in prod billing_delete_audit, row
+    # id 425) is 2026-12-01 11:57:32.118136Z — the operator pre-PG19-upgrade
+    # purge of audit history (no live users). Anything later must still warn.
+    assert mark == datetime(2026, 12, 1, 11, 57, 32, 118136, tzinfo=UTC)
