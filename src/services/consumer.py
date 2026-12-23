@@ -636,6 +636,96 @@ async def reclaim_pending(
     return total
 
 
+async def prune_stale_consumers(
+    redis_conn: aioredis.Redis,
+    settings: Settings,
+    consumer_name: str | None = None,
+) -> int:
+    """Delete stale consumer-group members with XGROUP DELCONSUMER.
+
+    Every pod rollout creates a new consumer (see :func:`resolve_consumer_name`,
+    which uses the Kubernetes pod ``HOSTNAME``) and nothing ever removed the old
+    ones, so the group accumulated one dead member per rollout (~519 on
+    ``billing:events`` and ~521 on ``billing:costs`` over ~120 days, measured
+    2026-12-23). Entries are tiny but unbounded and slow consumer-group metadata
+    iteration forever.
+
+    A member is pruned only when ALL THREE hold:
+      * it is NOT this pod's ``consumer_name`` — a live replica keeps its own
+        membership even before its first read or while idle;
+      * ``pending == 0`` — XGROUP DELCONSUMER also drops the member's PEL
+        entries, so deleting one with pending work would strand un-acked
+        messages; those belong to :func:`reclaim_pending` (XAUTOCLAIM) first;
+      * it has been idle longer than ``settings.consumer_stale_idle_seconds``
+        (7 days by default). A live replica polls XREADGROUP continuously and
+        its idle clock keeps resetting, so only a dead incarnation goes stale.
+
+    Returns the total number of members deleted across both streams. Never
+    raises: an error on one stream is logged as a warning and the other stream
+    is still pruned, so housekeeping can never abort the consume loop.
+    """
+    if consumer_name is None:
+        consumer_name = resolve_consumer_name(settings)
+    threshold_ms = settings.consumer_stale_idle_seconds * 1000
+    total = 0
+    # Same bounded metric vocabulary (`usage` | `cost`) and why, as
+    # reclaim_pending above.
+    for stream_name, stream_label in (
+        (settings.events_stream, _STREAM_USAGE),
+        (settings.costs_stream, _STREAM_COST),
+    ):
+        try:
+            consumers = await redis_conn.xinfo_consumers(stream_name, settings.consumer_group)
+            pruned = 0
+            for consumer in consumers:
+                name = consumer.get("name", "")
+                if isinstance(name, bytes):
+                    name = name.decode()
+                if name == consumer_name:
+                    continue
+                if int(consumer.get("pending", 0)) > 0:
+                    continue
+                if int(consumer.get("idle", 0)) <= threshold_ms:
+                    continue
+                try:
+                    await redis_conn.xgroup_delconsumer(stream_name, settings.consumer_group, name)
+                    pruned += 1
+                except RedisError:
+                    logger.warning(
+                        "stale_consumer_delete_failed",
+                        stream=stream_name,
+                        group=settings.consumer_group,
+                        consumer=name,
+                        exc_info=True,
+                    )
+            observability_metrics.consumer_group_consumers.labels(stream=stream_label).set(
+                len(consumers) - pruned
+            )
+            if pruned:
+                logger.info(
+                    "stale_consumers_pruned",
+                    stream=stream_name,
+                    group=settings.consumer_group,
+                    count=pruned,
+                )
+                total += pruned
+        except RedisError:
+            logger.warning(
+                "consumer_prune_failed",
+                stream=stream_name,
+                group=settings.consumer_group,
+                exc_info=True,
+            )
+        except Exception:
+            logger.warning(
+                "consumer_prune_failed",
+                stream=stream_name,
+                group=settings.consumer_group,
+                exc_info=True,
+            )
+    return total
+
+
 async def consume_events(
     redis_conn: aioredis.Redis,
     settings: Settings,
@@ -654,7 +744,9 @@ async def consume_events(
 
     On startup (and on ``consumer_pel_reclaim_interval_seconds`` thereafter) the
     loop runs an XAUTOCLAIM drain (FIX A2) to recover any PEL entries stranded by
-    a crashed consumer (its own previous incarnation or a dead peer).
+    a crashed consumer (its own previous incarnation or a dead peer), and prunes
+    stale zero-pending consumer-group members (:func:`prune_stale_consumers`) so
+    dead pod incarnations do not accumulate forever.
 
     FIX A1 — the loop also age-trims the cost stream (XTRIM MINID ~ now-36h) on
     ``cost_stream_trim_interval_seconds``. This runs here, independent of the
@@ -693,6 +785,7 @@ async def consume_events(
                         redis_conn, settings, event_buffer, cost_buffer, consumer_name
                     )
                     last_reclaim = time.monotonic()
+                    await prune_stale_consumers(redis_conn, settings, consumer_name)
 
                 # Periodic PEL drain under this replica's own consumer name.
                 now_m = time.monotonic()
@@ -701,6 +794,7 @@ async def consume_events(
                         redis_conn, settings, event_buffer, cost_buffer, consumer_name
                     )
                     last_reclaim = now_m
+                    await prune_stale_consumers(redis_conn, settings, consumer_name)
 
                 # FIX A1: age-bound BOTH ingest streams on their own interval,
                 # decoupled from rollup leadership. Guarded so a Redis hiccup can't

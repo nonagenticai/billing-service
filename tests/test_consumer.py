@@ -13,6 +13,7 @@ from services.consumer import (
     consume_events,
     ensure_consumer_groups,
     extract_service_key,
+    prune_stale_consumers,
     resolve_consumer_name,
 )
 from settings import Settings
@@ -1642,3 +1643,254 @@ class TestPelCounters:
         )
         assert after[("evicted", "usage")] == before[("evicted", "usage")]
         assert after[("reclaimed", "cost")] == before[("reclaimed", "cost")]
+
+
+# ===========================================================================
+# Stale consumer-group member pruning (XGROUP DELCONSUMER)
+#
+# Measured live 2026-12-23: the `billing-service` group had accumulated 519
+# consumers on `billing:events` and 521 on `billing:costs` over ~120 days —
+# one per pod rollout, because `resolve_consumer_name` uses HOSTNAME and
+# nothing ever called XGROUP DELCONSUMER. Pruning removes ONLY dead, idle,
+# zero-pending members; the current consumer and any consumer with pending
+# entries are never touched (DELCONSUMER would drop its PEL entries).
+# ===========================================================================
+
+
+def _with_idle(fake_redis, idle_ms: dict[str, int]):
+    """Wrap xinfo_consumers so named consumers report a chosen idle age."""
+    orig = fake_redis.xinfo_consumers
+
+    async def _wrapped(stream, group):
+        rows = await orig(stream, group)
+        return [{**row, "idle": idle_ms.get(row["name"], row["idle"])} for row in rows]
+
+    fake_redis.xinfo_consumers = _wrapped
+    return orig
+
+
+def _consumer_names(rows: list[dict]) -> set[str]:
+    return {row["name"] for row in rows}
+
+
+class TestPruneStaleConsumers:
+    async def test_prunes_stale_idle_zero_pending_consumer(self, fake_redis):
+        """A dead pod incarnation (stale idle, no pending) is deleted."""
+        from structlog.testing import capture_logs
+
+        settings = _test_settings()
+        await ensure_consumer_groups(fake_redis, settings)
+        for name in ("pod-current", "pod-old"):
+            await fake_redis.xgroup_createconsumer(
+                settings.events_stream, settings.consumer_group, name
+            )
+        stale_ms = settings.consumer_stale_idle_seconds * 1000 + 1
+        orig = _with_idle(fake_redis, {"pod-old": stale_ms, "pod-current": stale_ms})
+
+        with capture_logs() as logs:
+            pruned = await prune_stale_consumers(fake_redis, settings, "pod-current")
+
+        assert pruned == 1
+        assert _consumer_names(await orig(settings.events_stream, settings.consumer_group)) == {
+            "pod-current"
+        }
+        summaries = [e for e in logs if e.get("event") == "stale_consumers_pruned"]
+        assert len(summaries) == 1
+        assert summaries[0]["count"] == 1
+
+    async def test_keeps_consumer_with_pending_entries(self, fake_redis):
+        """A consumer with pending > 0 must be kept: DELCONSUMER drops its PEL."""
+        settings = _test_settings()
+        await ensure_consumer_groups(fake_redis, settings)
+        await fake_redis.xadd(
+            settings.events_stream,
+            {"tenant_id": T("t1"), "path": "/workers/api/tasks", "status_code": "200"},
+        )
+        await fake_redis.xreadgroup(
+            groupname=settings.consumer_group,
+            consumername="pod-pending",
+            streams={settings.events_stream: ">"},
+            count=1,
+            block=0,
+        )
+        stale_ms = settings.consumer_stale_idle_seconds * 1000 + 1
+        orig = _with_idle(fake_redis, {"pod-pending": stale_ms})
+
+        pruned = await prune_stale_consumers(fake_redis, settings, "pod-current")
+
+        assert pruned == 0
+        rows = await orig(settings.events_stream, settings.consumer_group)
+        assert _consumer_names(rows) == {"pod-pending"}
+        assert rows[0]["pending"] == 1
+
+    async def test_keeps_current_consumer_even_when_stale(self, fake_redis):
+        """This pod's own consumer is never deleted, whatever its idle age."""
+        settings = _test_settings()
+        await ensure_consumer_groups(fake_redis, settings)
+        await fake_redis.xgroup_createconsumer(
+            settings.events_stream, settings.consumer_group, "pod-current"
+        )
+        stale_ms = settings.consumer_stale_idle_seconds * 1000 + 1
+        orig = _with_idle(fake_redis, {"pod-current": stale_ms})
+
+        pruned = await prune_stale_consumers(fake_redis, settings, "pod-current")
+
+        assert pruned == 0
+        assert _consumer_names(await orig(settings.events_stream, settings.consumer_group)) == {
+            "pod-current"
+        }
+
+    async def test_keeps_recently_idle_consumer(self, fake_redis):
+        """Consumers at or below the threshold (including the boundary) are kept."""
+        settings = _test_settings()
+        await ensure_consumer_groups(fake_redis, settings)
+        for name in ("pod-recent", "pod-boundary"):
+            await fake_redis.xgroup_createconsumer(
+                settings.events_stream, settings.consumer_group, name
+            )
+        threshold_ms = settings.consumer_stale_idle_seconds * 1000
+        orig = _with_idle(
+            fake_redis, {"pod-recent": threshold_ms - 1000, "pod-boundary": threshold_ms}
+        )
+
+        pruned = await prune_stale_consumers(fake_redis, settings, "pod-current")
+
+        assert pruned == 0
+        assert _consumer_names(await orig(settings.events_stream, settings.consumer_group)) == {
+            "pod-recent",
+            "pod-boundary",
+        }
+
+    async def test_sets_consumer_group_consumers_gauge(self, fake_redis):
+        import observability.metrics as om
+
+        settings = _test_settings()
+        await ensure_consumer_groups(fake_redis, settings)
+        for stream, name in (
+            (settings.events_stream, "pod-current"),
+            (settings.events_stream, "pod-old"),
+            (settings.costs_stream, "pod-live"),
+        ):
+            await fake_redis.xgroup_createconsumer(stream, settings.consumer_group, name)
+        stale_ms = settings.consumer_stale_idle_seconds * 1000 + 1
+        _with_idle(fake_redis, {"pod-old": stale_ms})
+
+        assert await prune_stale_consumers(fake_redis, settings, "pod-current") == 1
+
+        assert om.consumer_group_consumers.labels(stream="usage")._value.get() == 1
+        assert om.consumer_group_consumers.labels(stream="cost")._value.get() == 1
+
+    async def test_redis_error_is_swallowed_and_other_stream_still_pruned(self, fake_redis):
+        """A RedisError on one stream does not escape; the other stream is pruned."""
+        settings = _test_settings()
+        await ensure_consumer_groups(fake_redis, settings)
+        await fake_redis.xgroup_createconsumer(
+            settings.costs_stream, settings.consumer_group, "pod-old"
+        )
+        stale_ms = settings.consumer_stale_idle_seconds * 1000 + 1
+        orig = fake_redis.xinfo_consumers
+
+        async def _failing_events_xinfo(stream, group):
+            if stream == settings.events_stream:
+                raise RedisConnectionError("redis down")
+            rows = await orig(stream, group)
+            return [{**row, "idle": stale_ms} for row in rows]
+
+        fake_redis.xinfo_consumers = _failing_events_xinfo
+
+        assert await prune_stale_consumers(fake_redis, settings, "pod-current") == 1
+        assert _consumer_names(await orig(settings.costs_stream, settings.consumer_group)) == set()
+
+    async def test_unexpected_exception_is_swallowed(self, fake_redis):
+        settings = _test_settings()
+        await ensure_consumer_groups(fake_redis, settings)
+
+        async def _boom(stream, group):
+            raise RuntimeError("boom")
+
+        fake_redis.xinfo_consumers = _boom
+
+        assert await prune_stale_consumers(fake_redis, settings, "pod-current") == 0
+
+    async def test_consumer_loop_prunes_on_startup(self, fake_redis, monkeypatch):
+        monkeypatch.delenv("HOSTNAME", raising=False)
+        settings = _test_settings()
+        await ensure_consumer_groups(fake_redis, settings)
+        await fake_redis.xgroup_createconsumer(
+            settings.events_stream, settings.consumer_group, "pod-old"
+        )
+        stale_ms = settings.consumer_stale_idle_seconds * 1000 + 1
+        orig = _with_idle(fake_redis, {"pod-old": stale_ms})
+        event_buffer: list[dict] = []
+        cost_buffer: list[dict] = []
+        stop_event = asyncio.Event()
+
+        async def _stop_soon():
+            await asyncio.sleep(0.3)
+            stop_event.set()
+
+        await asyncio.gather(
+            consume_events(fake_redis, settings, event_buffer, cost_buffer, stop_event),
+            _stop_soon(),
+        )
+
+        assert _consumer_names(await orig(settings.events_stream, settings.consumer_group)) == {
+            settings.consumer_name
+        }
+
+    async def test_consumer_loop_runs_periodic_prune(self, fake_redis, monkeypatch):
+        monkeypatch.delenv("HOSTNAME", raising=False)
+        settings = _test_settings(consumer_pel_reclaim_interval_seconds=0.0)
+        await ensure_consumer_groups(fake_redis, settings)
+
+        calls: list[str] = []
+        orig = fake_redis.xinfo_consumers
+
+        async def _spy(stream, group):
+            calls.append(stream)
+            return await orig(stream, group)
+
+        fake_redis.xinfo_consumers = _spy
+        stop_event = asyncio.Event()
+
+        async def _stop_soon():
+            await asyncio.sleep(0.2)
+            stop_event.set()
+
+        await asyncio.gather(
+            consume_events(fake_redis, settings, [], [], stop_event),
+            _stop_soon(),
+        )
+
+        # One startup prune covers both streams; periodic pruning adds at least one more.
+        assert calls.count(settings.events_stream) >= 2
+        assert calls.count(settings.costs_stream) >= 2
+
+    async def test_prune_redis_error_does_not_break_consume_loop(self, fake_redis, monkeypatch):
+        monkeypatch.delenv("HOSTNAME", raising=False)
+        settings = _test_settings()
+        await ensure_consumer_groups(fake_redis, settings)
+
+        async def _boom(stream, group):
+            raise RedisConnectionError("redis xinfo down")
+
+        fake_redis.xinfo_consumers = _boom
+        await fake_redis.xadd(
+            settings.events_stream,
+            {"tenant_id": T("t1"), "path": "/workers/api/tasks", "status_code": "200"},
+        )
+        event_buffer: list[dict] = []
+        cost_buffer: list[dict] = []
+        stop_event = asyncio.Event()
+
+        async def _stop_soon():
+            await asyncio.sleep(0.4)
+            stop_event.set()
+
+        await asyncio.gather(
+            consume_events(fake_redis, settings, event_buffer, cost_buffer, stop_event),
+            _stop_soon(),
+        )
+
+        assert len(event_buffer) == 1
+        assert event_buffer[0]["_service_key"] == "workers"

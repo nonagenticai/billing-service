@@ -3161,15 +3161,29 @@ pel_entries_evicted_total = Counter(
     ["stream"],  # usage | cost
 )
 
-# Birth both series on both streams. Same rule as every counter in this module,
-# and it bites hardest here: the healthy reading of the eviction counter is a
-# PERMANENT ZERO, so without birth an `increase(...) > 0` alert selects an empty
-# vector on every healthy pod and is vacuously green — indistinguishable from a
-# clean estate, which is exactly the alert-vacuity failure this file documents at
-# length on billing_pricing_miss_total.
+consumer_group_consumers = Gauge(
+    "billing_consumer_group_consumers",
+    "Number of consumers in the Redis consumer group per ingest stream, "
+    "SAMPLED by services.consumer.prune_stale_consumers on consumer startup and "
+    "on the consumer_pel_reclaim_interval_seconds cadence. Every pod rollout "
+    "creates a new consumer name and dead ones were never removed; measured "
+    "2026-12-23 the group held 519 consumers on billing:events and 521 on "
+    "billing:costs over ~120 days. A steadily rising series means pruning is "
+    "not keeping up; the expected resting value is the replica count. `stream` "
+    "is the bounded usage/cost vocabulary, not the raw Redis stream name.",
+    ["stream"],  # usage | cost
+)
+
+# Birth all three series on both streams. Same rule as every counter in this
+# module, and it bites hardest here: the healthy reading of the eviction counter
+# is a PERMANENT ZERO, so without birth an `increase(...) > 0` alert selects an
+# empty vector on every healthy pod and is vacuously green — indistinguishable
+# from a clean estate, which is exactly the alert-vacuity failure this file
+# documents at length on billing_pricing_miss_total.
 for _pel_stream in PEL_STREAMS:
     pel_entries_reclaimed_total.labels(stream=_pel_stream)
     pel_entries_evicted_total.labels(stream=_pel_stream)
+    consumer_group_consumers.labels(stream=_pel_stream)
 
 
 # ---------------------------------------------------------------------------

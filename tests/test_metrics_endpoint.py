@@ -132,6 +132,8 @@ def test_metrics_endpoint_exposes_custom_billing_counters(app_client: TestClient
         # eviction site says it "must be loud"; a structlog warning is not.
         "billing_pel_entries_evicted_total",
         "billing_pel_entries_reclaimed_total",
+        # Consumer-group membership per stream, sampled by stale-consumer pruning.
+        "billing_consumer_group_consumers",
         # An event_ts accepted up to 90 days back, landing in a day the ~3-day
         # reconcile window no longer revisits.
         "billing_cost_event_ts_backdated_past_rollup_total",
