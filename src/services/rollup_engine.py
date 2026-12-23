@@ -22,13 +22,16 @@ from models.db import (
     NULL_PLAN_ID,
     NULL_PROJECT_ID,
     NULL_SUBJECT_ID,
+    BudgetOverageAlert,
     CostActorDaily,
     CostDaily,
     CostEvent,
     CostUsageDaily,
+    DlqArchive,
     MeteringDaily,
     MeteringEvent,
     MeteringHourly,
+    ProcessedCostEventKey,
     ProcessedCostMessage,
     ProcessedEventMessage,
     RequestQuotaConfig,
@@ -1240,15 +1243,37 @@ def _source_day_queries(floor: date, yesterday: date):
     # day (re-rolled forever, never satisfied) while the event day it actually
     # belongs to went unreported.
     c_day = func.cast(func.timezone("UTC", cost_event_time), Date)
-    m_src = (select(m_day).where(m_day >= floor, m_day <= yesterday).group_by(m_day)).except_(
-        select(MeteringDaily.bucket_date)
-    )
+    # Sargable bounds on the raw timestamp columns so the wrapped date
+    # expressions above cannot defeat partition pruning / the bucket_hour index.
+    # Lower bound only on the cost side: the documented invariant is
+    # event_ts <= created_at, so an event whose UTC day is >= floor was created
+    # no earlier than floor midnight; an upper bound on created_at would drop a
+    # late-ingested event whose event day is still in the window.
+    floor_start = datetime(floor.year, floor.month, floor.day, tzinfo=UTC)
+    end_exclusive = datetime(
+        yesterday.year, yesterday.month, yesterday.day, tzinfo=UTC
+    ) + timedelta(days=1)
+    m_src = (
+        select(m_day)
+        .where(
+            m_day >= floor,
+            m_day <= yesterday,
+            MeteringHourly.bucket_hour >= floor_start,
+            MeteringHourly.bucket_hour < end_exclusive,
+        )
+        .group_by(m_day)
+    ).except_(select(MeteringDaily.bucket_date))
     # A day whose events are ALL parked has no billable cost and must not be
     # reported as a gap — re-rolling it would write nothing and it would be
     # rediscovered as missing on every pass.
     c_src = (
         select(c_day)
-        .where(c_day >= floor, c_day <= yesterday, CostEvent.excluded_from_billing.is_(False))
+        .where(
+            c_day >= floor,
+            c_day <= yesterday,
+            CostEvent.excluded_from_billing.is_(False),
+            CostEvent.created_at >= floor_start,
+        )
         .group_by(c_day)
     ).except_(select(CostDaily.bucket_date))
     return m_src, c_src
@@ -1660,7 +1685,7 @@ async def cost_events_oldest_age_seconds(
     reference = now or datetime.now(UTC)
 
     async with session_factory() as session:
-        oldest = (await session.execute(select(func.min(CostEvent.created_at)))).scalar()
+        oldest = await _oldest_cost_events_created_at(session)
 
     if oldest is None:
         # EMPTY, which here is the alarming reading and not an abstention. 0 is
@@ -1997,13 +2022,25 @@ async def cleanup_old_events(
     # below can never be observed. Production passes nothing and reads the clock.
     cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
 
+    # Batched on purpose: one DELETE over 90 days of rows holds row locks, bloats
+    # WAL and makes the statement-level delete-audit trigger materialise OLD TABLE
+    # for the whole set. Each batch commits independently.
+    total = 0
+    batch_size = 5000
     async with session_factory() as session:
-        result = cast(
-            "CursorResult[Any]",
-            await session.execute(delete(MeteringEvent).where(MeteringEvent.created_at < cutoff)),
-        )
-        await session.commit()
-        total = result.rowcount or 0
+        while True:
+            batch_ids = (
+                select(MeteringEvent.id).where(MeteringEvent.created_at < cutoff).limit(batch_size)
+            )
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(delete(MeteringEvent).where(MeteringEvent.id.in_(batch_ids))),
+            )
+            await session.commit()
+            deleted = result.rowcount or 0
+            total += deleted
+            if deleted < batch_size:
+                break
 
     if total:
         logger.info("retention_cleanup", deleted=total, cutoff=cutoff.isoformat())
@@ -2041,6 +2078,139 @@ async def cleanup_old_processed_messages(
     return total
 
 
+async def cleanup_old_metering_hourly(
+    session_factory: async_sessionmaker[AsyncSession],
+    retention_days: int,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Delete ``billing_metering_hourly`` buckets older than ``retention_days``.
+
+    The hourly table had no retention path at all: it grew without bound and
+    every lag/gap query scanned it. The retention floor is the caller's job —
+    pass at least ``max(retention_days, rollup_catchup_max_days + 2)`` so the
+    daily catch-up and the ``metering_covered`` guard can still read every hour
+    they may roll or clear.
+    """
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
+    async with session_factory() as session:
+        result = cast(
+            "CursorResult[Any]",
+            await session.execute(
+                delete(MeteringHourly).where(MeteringHourly.bucket_hour < cutoff)
+            ),
+        )
+        await session.commit()
+        total = result.rowcount or 0
+    if total:
+        logger.info("metering_hourly_cleanup", deleted=total, cutoff=cutoff.isoformat())
+    return total
+
+
+async def cleanup_old_processed_event_keys(
+    session_factory: async_sessionmaker[AsyncSession],
+    retention_days: int,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Prune ``processed_cost_event_keys`` (producer wire-key idempotency) past ``retention_days``.
+
+    Deliberately NOT on the 2-day stream-inbox horizon: producer outboxes can
+    replay an event key well after the Redis stream entry is gone. It uses the
+    raw-event retention window (90 days by default), which already outlives any
+    plausible replay while keeping the table bounded.
+    """
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
+    async with session_factory() as session:
+        result = cast(
+            "CursorResult[Any]",
+            await session.execute(
+                delete(ProcessedCostEventKey).where(ProcessedCostEventKey.processed_at < cutoff)
+            ),
+        )
+        await session.commit()
+        total = result.rowcount or 0
+    if total:
+        logger.info("processed_event_keys_cleanup", deleted=total, cutoff=cutoff.isoformat())
+    return total
+
+
+async def cleanup_old_dlq_archive(
+    session_factory: async_sessionmaker[AsyncSession],
+    retention_days: int = 180,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Bound ``billing_dlq_archive`` (full JSONB payloads per archived dead letter)."""
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
+    async with session_factory() as session:
+        result = cast(
+            "CursorResult[Any]",
+            await session.execute(delete(DlqArchive).where(DlqArchive.archived_at < cutoff)),
+        )
+        await session.commit()
+        total = result.rowcount or 0
+    if total:
+        logger.info("dlq_archive_cleanup", deleted=total, cutoff=cutoff.isoformat())
+    return total
+
+
+async def cleanup_old_budget_overage_alerts(
+    session_factory: async_sessionmaker[AsyncSession],
+    months: int = 13,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Prune ``budget_overage_alerts`` dedupe rows for periods older than ``months``.
+
+    Once a period is over its ``(budget_id, threshold_pct, period_start,
+    target_key)`` row can never match another crossing (all keys are
+    period-scoped), so it is dead weight in a table that otherwise grows forever.
+    """
+    reference = now or datetime.now(UTC)
+    cutoff = reference - timedelta(days=months * 31)
+    async with session_factory() as session:
+        result = cast(
+            "CursorResult[Any]",
+            await session.execute(
+                delete(BudgetOverageAlert).where(BudgetOverageAlert.period_start < cutoff)
+            ),
+        )
+        await session.commit()
+        total = result.rowcount or 0
+    if total:
+        logger.info("budget_overage_alerts_cleanup", deleted=total, cutoff=cutoff.isoformat())
+    return total
+
+
+async def _oldest_cost_events_created_at(session: AsyncSession) -> datetime | None:
+    """``min(created_at)`` of ``billing_cost_events``, scanning the oldest populated partition.
+
+    The full-table ``min`` scans every retained partition on every leader tick.
+    Because ``created_at`` is the partition key, the minimum must live in the
+    oldest non-empty monthly partition. Falls back to the plain query when the
+    table is not partitioned (the create_all test schema).
+    """
+    rows = (
+        await session.execute(
+            text(
+                "SELECT c.relname FROM pg_inherits i "
+                "JOIN pg_class c ON c.oid = i.inhrelid "
+                "WHERE i.inhparent = 'billing_cost_events'::regclass"
+            )
+        )
+    ).all()
+    names = sorted(row[0] for row in rows if _COST_PARTITION_RE.match(row[0]))
+    if not names:
+        return (await session.execute(select(func.min(CostEvent.created_at)))).scalar()
+    for name in names:
+        # name is validated by _COST_PARTITION_RE → safe to interpolate
+        oldest = (await session.execute(text(f'SELECT min(created_at) FROM "{name}"'))).scalar()
+        if oldest is not None:
+            return oldest
+    return None
+
+
 async def trim_stream(
     redis_conn: Any,
     stream: str,
@@ -2061,9 +2231,13 @@ async def trim_stream(
     (kept strictly below the inbox retention) guarantees any replayable entry
     still has its dedup row, so the claim in ``flush_costs`` / ``flush_events``
     drops it. Redis stream ids are ``<ms>-<seq>``; the cutoff is the service-clock
-    millisecond boundary. ``~`` (approximate) lets Redis trim at macro-node
-    granularity for efficiency — it never trims a TOO-young entry, only possibly
-    keeps a few slightly-older ones, which is safe (they still have inbox rows).
+    millisecond boundary. The trim is EXACT (no ``~``): an approximate trim can
+    keep a macro-node whose oldest entry is older than the cutoff, and on a
+    low-volume stream that entry can age past the inbox prune horizon — then a
+    NOGROUP replay would re-process it without its dedup row (double-debit /
+    additive double-count). Exact trimming on these low-volume streams is cheap
+    and makes "no replayable entry is older than max_age_hours" true by
+    construction.
 
     Stream-agnostic: the ``stream=`` log label disambiguates which stream was
     trimmed. No-op (returns 0) when ``redis_conn`` is None. Returns entries removed.
@@ -2083,7 +2257,7 @@ async def trim_stream(
     if redis_conn is None:
         return 0
     cutoff_ms = int((datetime.now(UTC) - timedelta(hours=max_age_hours)).timestamp() * 1000)
-    removed = await redis_conn.xtrim(stream, minid=cutoff_ms, approximate=True)
+    removed = await redis_conn.xtrim(stream, minid=cutoff_ms, approximate=False)
     removed = removed or 0
     observability_metrics.cost_dead_letter_expired_total.labels(stream=stream).inc(removed)
     if removed:
@@ -2234,6 +2408,9 @@ async def drop_old_cost_partitions(
     financial records (unrecoverable). The ERROR log is the alarm.
     """
     if retention_days <= 0:
+        observability_metrics.cost_partition_drop_refused_total.labels(
+            reason="non_positive_retention_days"
+        ).inc()
         logger.error(
             "cost_partition_drop_refused",
             reason="non_positive_retention_days",
@@ -2255,6 +2432,9 @@ async def drop_old_cost_partitions(
         if not dropped:
             return []
         if len(dropped) > MAX_COST_PARTITIONS_DROPPED_PER_RUN:
+            observability_metrics.cost_partition_drop_refused_total.labels(
+                reason="drop_set_exceeds_bound"
+            ).inc()
             logger.error(
                 "cost_partition_drop_refused",
                 reason="drop_set_exceeds_bound",

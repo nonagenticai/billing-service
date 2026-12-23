@@ -375,18 +375,24 @@ AS $function$
             partition_name TEXT;
             from_date TEXT;
             to_date TEXT;
+            next_year integer;
+            next_month integer;
         BEGIN
             partition_name := format('billing_cost_events_%s_%s',
                 lpad(p_year::text, 4, '0'),
                 lpad(p_month::text, 2, '0'));
-            from_date := format('%s-%s-01',
+            next_year := CASE WHEN p_month = 12 THEN p_year + 1 ELSE p_year END;
+            next_month := CASE WHEN p_month = 12 THEN 1 ELSE p_month + 1 END;
+            -- Explicit UTC bounds: unqualified timestamps are interpreted in the
+            -- session TimeZone (Europe/Amsterdam in production), which shifts the
+            -- bounds into an overlap with the previous partition and aborts the
+            -- daily pass (the 2027-06 mint would start 2027-05-31 22:00 UTC).
+            from_date := format('%s-%s-01 00:00:00+00',
                 lpad(p_year::text, 4, '0'),
                 lpad(p_month::text, 2, '0'));
-            -- Compute the next month's start by adding 1 month then truncating.
-            to_date := to_char(
-                (from_date::timestamp + interval '1 month')::date,
-                'YYYY-MM-01'
-            );
+            to_date := format('%s-%s-01 00:00:00+00',
+                lpad(next_year::text, 4, '0'),
+                lpad(next_month::text, 2, '0'));
 
             EXECUTE format(
                 'CREATE TABLE IF NOT EXISTS %I PARTITION OF billing_cost_events

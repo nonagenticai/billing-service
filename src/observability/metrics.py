@@ -1893,6 +1893,17 @@ budget_licence_max_utilisation_ratio = Gauge(
 # a leader flag can only ever bless a stale series. A timestamp cannot: it is
 # written by the audit itself, so it stops advancing exactly when the
 # measurement stops being true.
+cost_partition_drop_refused_total = Counter(
+    "billing_cost_partition_drop_refused_total",
+    "Refusals of cost partition retention, by reason. A refusal refused the "
+    "whole DROP set (non_positive_retention_days or drop_set_exceeds_bound), so "
+    "aged partitions accumulate on disk until an operator acts; previously this "
+    "was a log line only.",
+    ["reason"],
+)
+for _refusal_reason in ("non_positive_retention_days", "drop_set_exceeds_bound"):
+    cost_partition_drop_refused_total.labels(reason=_refusal_reason)
+
 truncate_guard_relations = Gauge(
     "billing_truncate_guard_relations",
     "Ledger relations currently carrying the BEFORE TRUNCATE guard trigger "
@@ -3184,6 +3195,17 @@ for _pel_stream in PEL_STREAMS:
     pel_entries_reclaimed_total.labels(stream=_pel_stream)
     pel_entries_evicted_total.labels(stream=_pel_stream)
     consumer_group_consumers.labels(stream=_pel_stream)
+
+consumer_errors_total = Counter(
+    "billing_consumer_errors_total",
+    "Unexpected exceptions caught by the stream consumer loop, by kind. "
+    "Before the broad arm existed an exception outside (TimeoutError, OSError, "
+    "KeyError, ValueError, TypeError) escaped consume_events and ended the task "
+    "for the process lifetime while the pod stayed Ready; the PEL kept the "
+    "unacked entries, so the loss was a silent ingest stall, not data loss.",
+    ["kind"],  # unexpected
+)
+consumer_errors_total.labels(kind="unexpected")
 
 
 # ---------------------------------------------------------------------------

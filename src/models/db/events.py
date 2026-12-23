@@ -161,11 +161,12 @@ class MeteringEvent(Base):
     )
 
     __table_args__ = (
-        Index("ix_events_tenant_created", "tenant_id", "created_at"),
-        Index("ix_events_license_created", "license_id", "created_at"),
-        Index("ix_events_subject_created", "subject_id", "created_at"),
+        # Raw metering_events is read only by the rollup on created_at (plus a
+        # direct event_ts range below); tenant/license/subject/tenant_name
+        # indexes had no predicate in the service and were dropped in migration
+        # 0062 (conveyor: the table's index footprint was ~47 MB before the
+        # 2026-12-23 wipe, and every index is paid on each ingest INSERT).
         Index("ix_events_created", "created_at"),
-        Index("ix_metering_events_tenant_name", "tenant_name"),
         # PARTIAL, for the same reason ``ix_costs_event_ts`` is: ``event_ts`` is
         # NULL for 100% of pre-0034 history and is never backfilled, so a full
         # index would mostly index absence.

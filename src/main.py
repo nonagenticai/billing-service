@@ -350,10 +350,14 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
             # (This decouples the cost consumer from the rollup/watcher loops'
             # Postgres advisory-lock election: the consumer does not depend on
             # that election being healthy.)
+            # Pass None, not the boot-time client: the loop resolves the live
+            # client through get_redis() on every iteration, so a supervised
+            # client rebuild heals the consumer instead of leaving it on the
+            # dead object for the process lifetime.
             tasks.append(
                 asyncio.create_task(
                     consume_events(
-                        redis_conn,
+                        None,
                         settings,
                         event_buffer,
                         cost_buffer,
@@ -367,7 +371,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         tasks.append(
             asyncio.create_task(
                 run_flush_loop(
-                    settings, session_factory, redis_conn, event_buffer, cost_buffer, stop_event
+                    settings, session_factory, None, event_buffer, cost_buffer, stop_event
                 ),
                 name="flush",
             )
@@ -379,7 +383,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
 
         tasks.append(
             asyncio.create_task(
-                run_rollup_loop(settings, session_factory, stop_event, redis_conn),
+                run_rollup_loop(settings, session_factory, stop_event, None),
                 name="rollup",
             )
         )

@@ -26,6 +26,7 @@ from redis.exceptions import RedisError
 
 import observability.metrics as observability_metrics
 from db import get_session_factory
+from redis_client import resolve_redis
 from services._parsers import parse_event_ts
 from services.dlq_ops import archive_then_trim_dead_letter, sample_oldest_age
 from services.rollup_engine import EVENTS_STREAM_MAX_AGE_HOURS, trim_stream
@@ -727,7 +728,7 @@ async def prune_stale_consumers(
 
 
 async def consume_events(
-    redis_conn: aioredis.Redis,
+    redis_conn: aioredis.Redis | None,
     settings: Settings,
     event_buffer: list[dict],
     cost_buffer: list[dict],
@@ -772,10 +773,18 @@ async def consume_events(
     reclaim_interval = settings.consumer_pel_reclaim_interval_seconds
     last_trim = 0.0
     trim_interval = settings.cost_stream_trim_interval_seconds
+    # A caller-supplied client (tests) is used as-is; passing None makes the
+    # loop resolve the live client through get_redis() on every iteration, so
+    # a supervised rebuild reaches this long-lived loop too.
+    override = redis_conn
 
     try:
         while not stop_event.is_set():
             try:
+                redis_conn = resolve_redis(override)
+                if redis_conn is None:
+                    await asyncio.sleep(1)
+                    continue
                 if not groups_ready:
                     await ensure_consumer_groups(redis_conn, settings)
                     groups_ready = True
@@ -881,7 +890,9 @@ async def consume_events(
             except aioredis.ResponseError as e:
                 if "NOGROUP" in str(e):
                     logger.warning("consumer_group_lost_recreating", exc_info=True)
-                    await ensure_consumer_groups(redis_conn, settings)
+                    current = resolve_redis(override)
+                    if current is not None:
+                        await ensure_consumer_groups(current, settings)
                 else:
                     logger.warning("consumer_error", exc_info=True)
                 await asyncio.sleep(1)
@@ -889,7 +900,15 @@ async def consume_events(
                 # Transient Redis connectivity — sleep and retry.
                 logger.warning("consumer_redis_error", exc_info=True)
                 await asyncio.sleep(1)
-            except (TimeoutError, OSError, KeyError, ValueError, TypeError):  # fmt: skip
+            except Exception:
+                # Deliberately broad: previously this arm enumerated
+                # (TimeoutError, OSError, KeyError, ValueError, TypeError), so
+                # any other exception escaped the ``while`` and ended the only
+                # consumer task for this process's lifetime while the pod
+                # stayed Ready — ingest/XACK/trim stopped silently. One bad
+                # entry must cost one cycle, not the consumer: the PEL keeps
+                # the unacked entry, so nothing is lost.
+                observability_metrics.consumer_errors_total.labels(kind="unexpected").inc()
                 logger.error("consumer_error_unexpected", exc_info=True)
                 await asyncio.sleep(1)
     finally:

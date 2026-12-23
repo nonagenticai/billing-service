@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import observability.metrics as observability_metrics
 from models.db import CostActorDaily, CostUsageDaily
+from redis_client import resolve_redis
 from services import audit as audit_svc
 from services._parsers import (
     _parse_decimal,
@@ -45,7 +46,11 @@ from services.ledger_guard_audit import run_ledger_guard_audit
 from services.rollup_engine import (
     EVENTS_STREAM_MAX_AGE_HOURS,
     catchup_daily,
+    cleanup_old_budget_overage_alerts,
+    cleanup_old_dlq_archive,
     cleanup_old_events,
+    cleanup_old_metering_hourly,
+    cleanup_old_processed_event_keys,
     cleanup_old_processed_messages,
     cost_events_oldest_age_seconds,
     daily_actor_axis_cardinality,
@@ -73,6 +78,13 @@ logger = structlog.stdlib.get_logger(__name__)
 # loop hundreds of times. The retention floor below already caps the gap; this
 # is a belt-and-braces ceiling.
 MAX_CATCHUP_DAYS = 92
+
+# How many hourly re-rolls one leader tick may run. A cold hourly table after
+# an outage is up to ~2208 hours; doing them all in one tick delays the daily
+# pass and partition creation for minutes. The backlog drains over successive
+# ticks (the daily pass waits until the hourly stage has caught up, since it
+# reads metering_hourly).
+MAX_HOURLY_ROLLUPS_PER_PASS = 96
 
 # How many CONSECUTIVE failed rollup cycles the leader tolerates before it
 # releases the advisory lock and lets another replica race for it.
@@ -296,7 +308,12 @@ async def run_flush_loop(
     """
     cg = settings.consumer_group
     poll_interval = 0.1  # check buffer sizes frequently
+    override = redis_conn
     while not stop_event.is_set():
+        # Resolve through get_redis() when no fixed client was supplied: a
+        # supervised rebuild replaces the module-global client, and a loop
+        # holding the dead boot object would never XACK or dead-letter again.
+        redis_conn = resolve_redis(override)
         # In-flight batch sizes, captured immediately BEFORE each flush call
         # and zeroed once it returns. ``flush_events``/``flush_costs`` drain
         # their buffer as their SECOND statement (``batch = list(events);
@@ -484,9 +501,12 @@ async def run_rollup_loop(
         consecutive_failures = 0
         wait_seconds = retry_seconds
 
+    override = redis_conn
+
     try:
         while not stop_event.is_set():
             try:
+                redis_conn = resolve_redis(override)
                 # Interruptible wait (was a bare asyncio.sleep): shutdown must not
                 # have to wait out a full interval either.
                 with contextlib.suppress(TimeoutError):
@@ -707,8 +727,20 @@ async def run_rollup_loop(
                     # the daily pass reads them — rollup_hourly only ever does the
                     # previous hour, so an interior hole never self-heals otherwise.
                     floor_dt = datetime.now(UTC) - timedelta(days=cap_days)
-                    for hour in await missing_event_hours(session_factory, floor_dt):
+                    missing_hours = await missing_event_hours(session_factory, floor_dt)
+                    for hour in missing_hours[:MAX_HOURLY_ROLLUPS_PER_PASS]:
                         await rollup_hourly(session_factory, hour)
+                    if len(missing_hours) > MAX_HOURLY_ROLLUPS_PER_PASS:
+                        # Drain the remainder on later ticks BEFORE the daily
+                        # pass reads metering_hourly; leave last_daily_pass unset
+                        # so this block resumes next cycle.
+                        logger.info(
+                            "hourly_catchup_capped",
+                            processed=MAX_HOURLY_ROLLUPS_PER_PASS,
+                            remaining=len(missing_hours) - MAX_HOURLY_ROLLUPS_PER_PASS,
+                        )
+                        _cycle_ok()
+                        continue
 
                 # ⭐ Re-roll hours that received a metering event AFTER they had
                 # closed. On EVERY daily pass, not only the first, and BEFORE
@@ -735,7 +767,8 @@ async def run_rollup_loop(
                 reconcile_floor = datetime.now(UTC) - timedelta(
                     days=max(settings.daily_reconcile_days, 0) + 1
                 )
-                for hour in await late_event_hours(session_factory, reconcile_floor):
+                late_hours = await late_event_hours(session_factory, reconcile_floor)
+                for hour in late_hours[:MAX_HOURLY_ROLLUPS_PER_PASS]:
                     await rollup_hourly(session_factory, hour)
 
                 # Keep a rolling runway of cost_events partitions. cost_events is
@@ -832,11 +865,28 @@ async def run_rollup_loop(
                 except Exception:
                     logger.warning("daily_rollup_gap_scan_failed", exc_info=True)
 
-                if rolled_any:
+                # Maintenance runs after ANY completed daily pass, not only on
+                # a day that rolled something: catchup_daily returns rolled=[]
+                # on a healthy day with nothing new, which used to skip every
+                # prune and retain forever. A wedged rollup still raises before
+                # here and skips retention (never delete history a broken
+                # rollup is not replacing).
+                if rolled_any or catchup.complete:
                     await cleanup_old_events(session_factory, settings.retention_days)
                     # Prune the cost-stream idempotency inbox (own short horizon,
                     # independent of the raw-event retention window).
                     await cleanup_old_processed_messages(session_factory)
+                    # Previously unbounded tables. The hourly rollup is kept for
+                    # at least the daily catch-up window; the producer-key inbox
+                    # uses the full raw retention because outbox replays are not
+                    # bounded by the 36h stream age.
+                    await cleanup_old_metering_hourly(
+                        session_factory,
+                        max(settings.retention_days, settings.rollup_catchup_max_days + 2),
+                    )
+                    await cleanup_old_processed_event_keys(session_factory, settings.retention_days)
+                    await cleanup_old_dlq_archive(session_factory)
+                    await cleanup_old_budget_overage_alerts(session_factory)
                     # cost_events retention is partition-native: DROP whole aged
                     # partitions (instant reclaim, no dead-tuple bloat) rather than
                     # row-DELETE a 100MB+ table. metering_events (plain table) stays

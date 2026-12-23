@@ -157,6 +157,54 @@ async def test_drop_old_cost_partitions_noop_when_not_partitioned(db_session_fac
 
 
 @pytest.mark.integration
+async def test_minted_partition_bounds_are_utc_under_amsterdam_session_tz(db_engine):
+    """The minting function must emit UTC-midnight bounds regardless of session TZ."""
+    from db import Base
+    from models.db import delete_audit as da
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False)
+    try:
+        async with db_engine.begin() as conn:
+            await conn.exec_driver_sql("DROP TABLE IF EXISTS billing_cost_events CASCADE")
+            await conn.exec_driver_sql(
+                "CREATE TABLE billing_cost_events ("
+                "  id uuid DEFAULT gen_random_uuid(),"
+                "  created_at timestamptz NOT NULL,"
+                "  PRIMARY KEY (id, created_at)"
+                ") PARTITION BY RANGE (created_at)"
+            )
+            # Earlier tests install a stub helper in the shared schema; install
+            # the real body (with the UTC bounds) before exercising it.
+            await conn.exec_driver_sql(da.PARTITION_FN_WITH_AUDIT_DDL.replace("%", "%%"))
+            await conn.exec_driver_sql("SET LOCAL TimeZone = 'Europe/Amsterdam'")
+            await conn.exec_driver_sql("SELECT create_cost_events_partition_for(2027, 5)")
+            await conn.exec_driver_sql("SELECT create_cost_events_partition_for(2027, 6)")
+
+        async with factory() as s:
+            await s.execute(text("SET LOCAL TimeZone = 'UTC'"))
+            rows = (
+                await s.execute(
+                    text(
+                        "SELECT c.relname, pg_get_expr(c.relpartbound, c.oid) "
+                        "FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid "
+                        "WHERE i.inhparent = 'billing_cost_events'::regclass "
+                        "ORDER BY c.relname"
+                    )
+                )
+            ).all()
+        assert [r[0] for r in rows] == [
+            "billing_cost_events_2027_05",
+            "billing_cost_events_2027_06",
+        ]
+        assert "2027-06-01 00:00:00+00" in rows[1][1]
+        assert "2027-07-01 00:00:00+00" in rows[1][1]
+    finally:
+        async with db_engine.begin() as conn:
+            await conn.exec_driver_sql("DROP TABLE IF EXISTS billing_cost_events CASCADE")
+            await conn.run_sync(Base.metadata.tables["billing_cost_events"].create)
+
+
+@pytest.mark.integration
 async def test_drop_old_cost_partitions_drops_only_fully_aged(db_engine):
     """End-to-end against a real partitioned cost_events: only the fully-aged
     partition is dropped; the current (straddling) month is kept."""
