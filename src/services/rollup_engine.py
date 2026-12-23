@@ -4,7 +4,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 
@@ -35,6 +35,7 @@ from models.db import (
     ProcessedCostMessage,
     ProcessedEventMessage,
     RequestQuotaConfig,
+    RollupDailyState,
     classify_cost_attribution,
     cost_source_marks_refusal,
 )
@@ -353,6 +354,53 @@ async def rollup_hourly(
     return count
 
 
+async def daily_source_fingerprint(session: AsyncSession, target_date: date) -> str:
+    """Deterministic digest of the two sources ``rollup_daily`` aggregates for a day.
+
+    Cost side: the rows the cost aggregate reads — ``created_at >= day_start``
+    (the sargable/partition-prune bound) whose resolved event day
+    (``cost_event_time`` in UTC) is ``target_date`` — reduced to (all rows,
+    billable rows, newest ``created_at``). Raw rows are insert-only, so any new
+    event, deletion or exclusion-flag change moves this tuple.
+
+    Metering side: the day's ``billing_metering_hourly`` rows, whose counts are
+    replaced by ``rollup_hourly``'s UPSERT rather than appended. Hourly rows per
+    day are small, so a full-row md5 over the day's rows is both exact and cheap.
+
+    Used by ``catchup_daily`` to skip re-rolling a trailing reconcile-window day
+    whose inputs have not changed since the last roll. Computed inside
+    ``rollup_daily`` BEFORE its aggregates and stored in the same transaction, so
+    the recorded fingerprint is never newer than the data that was rolled: a row
+    committed at/after the roll forces one more re-roll, never a skip.
+    """
+    day_start = datetime(target_date.year, target_date.month, target_date.day, tzinfo=UTC)
+    day_end = day_start + timedelta(days=1)
+    cost_row = (
+        await session.execute(
+            select(
+                func.count().label("all_rows"),
+                func.count().filter(CostEvent.excluded_from_billing.is_(False)).label("billable"),
+                func.max(CostEvent.created_at).label("max_created"),
+            ).where(
+                CostEvent.created_at >= day_start,
+                func.cast(func.timezone("UTC", cost_event_time), Date) == target_date,
+            )
+        )
+    ).one()
+    max_created = cost_row.max_created.isoformat() if cost_row.max_created else "epoch"
+    metering_hash = (
+        await session.execute(
+            text(
+                "SELECT md5(coalesce(string_agg(t::text, '|' ORDER BY t.id), '')) "
+                "FROM billing_metering_hourly t "
+                "WHERE t.bucket_hour >= :day_start AND t.bucket_hour < :day_end"
+            ),
+            {"day_start": day_start, "day_end": day_end},
+        )
+    ).scalar_one()
+    return f"cost:{cost_row.all_rows}:{cost_row.billable}:{max_created}|hourly:{metering_hash}"
+
+
 async def rollup_daily(
     session_factory: async_sessionmaker[AsyncSession],
     target_date: date | None = None,
@@ -419,6 +467,13 @@ async def rollup_daily(
             text("SELECT pg_advisory_xact_lock(:cls, :obj)"),
             {"cls": ROLLUP_DAILY_LOCK_CLASSID, "obj": target_date.toordinal()},
         )
+
+        # ⭐ Dirty-day fingerprint: computed FIRST in this transaction, before any
+        # aggregate read, and stored with the rewritten rows below. Under READ
+        # COMMITTED the fingerprint snapshot is therefore <= the rollup's data
+        # snapshot: an event committed after the roll is outside the recorded
+        # fingerprint and forces a re-roll next pass — never a skipped row.
+        fingerprint = await daily_source_fingerprint(session, target_date)
 
         # Delete-then-rebuild this day's rollup rows — but the delete is GUARDED.
         # The ordering below (SELECT first, DELETE second, inside the guard) is
@@ -1179,6 +1234,20 @@ async def rollup_daily(
                 )
             )
 
+        state_upsert = pg_insert(RollupDailyState).values(
+            bucket_date=target_date,
+            source_fingerprint=fingerprint,
+            rolled_at=datetime.now(UTC),
+        )
+        await session.execute(
+            state_upsert.on_conflict_do_update(
+                index_elements=[RollupDailyState.bucket_date],
+                set_={
+                    "source_fingerprint": state_upsert.excluded.source_fingerprint,
+                    "rolled_at": state_upsert.excluded.rolled_at,
+                },
+            )
+        )
         await session.commit()
 
     if count or cost_rows:
@@ -1331,6 +1400,9 @@ class CatchupResult:
     boundary: date
     #: Number of due buckets before the cap was applied.
     due: int
+    #: Trailing reconcile-window days skipped because their source fingerprint
+    #: matched the one recorded by the last rollup_daily pass.
+    skipped: list[date] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -1407,10 +1479,37 @@ async def catchup_daily(
     }
     missing = set(await missing_daily_dates(session_factory, floor))
 
+    # Dirty-day skip: a reconcile-window day that is NOT missing and whose
+    # source fingerprint equals the one recorded when it was last rolled does not
+    # need re-rolling. Days with no recorded state, or whose fingerprint moved
+    # (a late event, a corrected hourly bucket, an exclusion change), roll as
+    # before. ``missing`` days ALWAYS roll regardless of state.
+    skipped: list[date] = []
+    window_checked = sorted(d for d in window if d not in missing and floor <= d <= boundary)
+    if window_checked:
+        async with session_factory() as session:
+            state_rows = (
+                await session.execute(
+                    select(RollupDailyState.bucket_date, RollupDailyState.source_fingerprint).where(
+                        RollupDailyState.bucket_date.in_(window_checked)
+                    )
+                )
+            ).all()
+            stored = {row[0]: row[1] for row in state_rows}
+            for day in window_checked:
+                recorded = stored.get(day)
+                if recorded is None:
+                    continue
+                if await daily_source_fingerprint(session, day) == recorded:
+                    skipped.append(day)
+
     # Belt-and-braces on the boundary: missing_daily_dates computes its own
     # `yesterday` from its own clock read, so a pass that straddles UTC midnight
     # could otherwise be handed today's date by it. Filter, do not trust.
-    candidates = sorted(d for d in (missing | window) if floor <= d <= boundary)
+    skip_set = set(skipped)
+    candidates = sorted(
+        d for d in (missing | window) if floor <= d <= boundary and d not in skip_set
+    )
 
     batch = candidates[:max_days] if max_days > 0 else []
     for day in batch:
@@ -1426,7 +1525,20 @@ async def catchup_daily(
         remaining=len(candidates) - len(batch),
         boundary=boundary,
         due=len(candidates),
+        skipped=skipped,
     )
+
+    if skipped:
+        logger.info(
+            "daily_rollup_skipped_clean_days",
+            days=[str(d) for d in skipped],
+            count=len(skipped),
+            note=(
+                "reconcile-window day(s) skipped: the source fingerprint matched "
+                "the one recorded by the last rollup_daily pass, so re-rolling "
+                "would rewrite identical buckets."
+            ),
+        )
 
     try:
         from observability.metrics import rollup_catchup_remaining_days
@@ -2007,14 +2119,32 @@ async def cleanup_old_events(
     *,
     now: datetime | None = None,
 ) -> int:
-    """Delete raw ``metering_events`` older than the retention period.
+    """Apply raw ``metering_events`` retention.
 
-    ``cost_events`` is deliberately NOT handled here: it is monthly
-    RANGE-partitioned, so its retention is partition-native via
-    :func:`drop_old_cost_partitions` (DROP a whole aged partition — instant
-    reclaim, no dead-tuple bloat from row-DELETE-ing a 100MB+ table).
-    ``metering_events`` is a plain table and stays on DELETE.
+    ``billing_metering_events`` is monthly RANGE-partitioned on ``created_at``
+    in production (alembic 0064), so retention there is partition-native via
+    :func:`drop_old_metering_event_partitions` — DROP a whole aged monthly
+    partition, instant reclaim and no dead-tuple bloat. The plain-table path
+    below (batched DELETE) remains for the non-partitioned ``create_all`` test
+    schema and any database still on the pre-0064 shape.
+
+    Returns rows deleted on the plain-table path; 0 on the partitioned path
+    (the partition drop logs its own row counts via
+    :func:`drop_old_metering_event_partitions`).
     """
+    async with session_factory() as probe_session:
+        relkind = (
+            await probe_session.execute(
+                text(
+                    "SELECT c.relkind FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'public' AND c.relname = 'billing_metering_events'"
+                )
+            )
+        ).scalar_one_or_none()
+    if relkind == "p":
+        await drop_old_metering_event_partitions(session_factory, retention_days, now=now)
+        return 0
     # ``now`` is injectable so the retention BOUNDARY is testable. Without it a
     # test can only seed at its own ``now - retention_days`` and hope: this
     # function recomputes the cutoff milliseconds LATER, so the seeded row is
@@ -2465,4 +2595,140 @@ async def drop_old_cost_partitions(
             await session.execute(text(f'DROP TABLE IF EXISTS "{name}"'))
         await session.commit()
     logger.info("cost_partitions_dropped", partitions=dropped, cutoff=cutoff.isoformat())
+    return dropped
+
+
+# ---------------------------------------------------------------------------
+# billing_metering_events partition lifecycle (alembic 0064)
+#
+# Same design as the cost_events helpers above: the daily pass mints partitions
+# ahead of time (an INSERT into a month with no partition hard-fails) and drops
+# fully-aged monthly partitions. The destructive-drop bound and refusal arms are
+# copied deliberately: DROP TABLE is invisible to both truncate/delete triggers.
+# ---------------------------------------------------------------------------
+
+_METERING_PARTITION_RE = re.compile(r"^billing_metering_events_(\d{4})_(0[1-9]|1[0-2])$")
+
+#: Most ``billing_metering_events`` partitions ONE retention run may DROP. Same
+#: bound and reasoning as :data:`MAX_COST_PARTITIONS_DROPPED_PER_RUN`.
+MAX_METERING_PARTITIONS_DROPPED_PER_RUN = 2
+
+
+def _aged_metering_partitions(names: Iterable[str], cutoff: datetime) -> list[str]:
+    """Names of ``billing_metering_events`` partitions whose whole month is older
+    than ``cutoff``. Pure helper mirroring :func:`_aged_cost_partitions`."""
+    aged: list[str] = []
+    for name in names:
+        match = _METERING_PARTITION_RE.match(name)
+        if match is None:
+            continue
+        year, month = int(match.group(1)), int(match.group(2))
+        upper_year, upper_month = (year + 1, 1) if month == 12 else (year, month + 1)
+        upper_bound = datetime(upper_year, upper_month, 1, tzinfo=UTC)
+        if upper_bound <= cutoff:
+            aged.append(name)
+    return sorted(aged)
+
+
+async def ensure_metering_event_partitions(
+    session_factory: async_sessionmaker[AsyncSession],
+    months_ahead: int,
+) -> list[str]:
+    """Idempotently ensure ``billing_metering_events`` has partitions for the
+    current month through ``months_ahead`` ahead.
+
+    Calls the DB helper ``create_metering_events_partition_for`` for each month.
+    A no-op (returns ``[]``) when the table is not partitioned — the
+    ``create_all`` test schema cannot emit PARTITION BY, and the minting function
+    can only run against a partitioned parent.
+    """
+    async with session_factory() as session:
+        relkind = (
+            await session.execute(
+                text(
+                    "SELECT c.relkind FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'public' AND c.relname = 'billing_metering_events'"
+                )
+            )
+        ).scalar_one_or_none()
+        if relkind != "p":
+            return []
+        touched: list[str] = []
+        for year, month in _months_to_ensure(datetime.now(UTC), months_ahead):
+            name = (
+                await session.execute(
+                    text("SELECT create_metering_events_partition_for(:y, :m)"),
+                    {"y": year, "m": month},
+                )
+            ).scalar_one()
+            touched.append(name)
+        await session.commit()
+    logger.info("metering_partitions_ensured", partitions=touched)
+    return touched
+
+
+async def drop_old_metering_event_partitions(
+    session_factory: async_sessionmaker[AsyncSession],
+    retention_days: int,
+    *,
+    now: datetime | None = None,
+) -> list[str]:
+    """Drop whole ``billing_metering_events`` partitions older than the retention window.
+
+    Partition-native retention mirroring :func:`drop_old_cost_partitions`: only
+    partitions whose entire month is older than ``retention_days`` are dropped.
+    REFUSES (drops nothing, returns ``[]``, logs ERROR) when
+    ``retention_days <= 0`` or the drop set exceeds
+    :data:`MAX_METERING_PARTITIONS_DROPPED_PER_RUN`. A no-op when the table is
+    not partitioned (``create_all`` test schema).
+    """
+    if retention_days <= 0:
+        logger.error(
+            "metering_partition_drop_refused",
+            reason="non_positive_retention_days",
+            retention_days=retention_days,
+            max_allowed=MAX_METERING_PARTITIONS_DROPPED_PER_RUN,
+        )
+        return []
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
+    async with session_factory() as session:
+        rows = await session.execute(
+            text(
+                "SELECT c.relname FROM pg_inherits i "
+                "JOIN pg_class c ON c.oid = i.inhrelid "
+                "WHERE i.inhparent = 'billing_metering_events'::regclass"
+            )
+        )
+        names = [row[0] for row in rows.all()]
+        dropped = _aged_metering_partitions(names, cutoff)
+        if not dropped:
+            return []
+        if len(dropped) > MAX_METERING_PARTITIONS_DROPPED_PER_RUN:
+            logger.error(
+                "metering_partition_drop_refused",
+                reason="drop_set_exceeds_bound",
+                partitions=dropped,
+                partition_count=len(dropped),
+                max_allowed=MAX_METERING_PARTITIONS_DROPPED_PER_RUN,
+                retention_days=retention_days,
+                cutoff=cutoff.isoformat(),
+            )
+            return []
+        row_counts = {
+            name: (await session.execute(text(f'SELECT count(*) FROM "{name}"'))).scalar_one()
+            for name in dropped
+        }
+        logger.error(
+            "metering_partitions_dropping",
+            partitions=dropped,
+            row_counts=row_counts,
+            rows_total=sum(row_counts.values()),
+            retention_days=retention_days,
+            cutoff=cutoff.isoformat(),
+        )
+        for name in dropped:
+            await session.execute(text(f'DROP TABLE IF EXISTS "{name}"'))
+        await session.commit()
+    logger.info("metering_partitions_dropped", partitions=dropped, cutoff=cutoff.isoformat())
     return dropped

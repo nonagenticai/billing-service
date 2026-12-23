@@ -218,3 +218,63 @@ def test_retention_days_env_var_zero_rejected(monkeypatch):
 def test_retention_days_default_is_unchanged_and_accepted():
     assert Settings().retention_days == 90
     assert Settings(retention_days=MIN_RETENTION_DAYS).retention_days == MIN_RETENTION_DAYS
+
+
+# ── DB pool / statement timeout knobs ────────────────────────────────────────
+
+
+def test_db_pool_settings_defaults_match_historical_constants():
+    s = Settings()
+    assert s.db_pool_size == 5
+    assert s.db_max_overflow == 10
+    assert s.db_pool_timeout_seconds == 10.0
+    assert s.db_connect_timeout_seconds == 5
+    assert s.db_statement_timeout_ms == 0
+
+
+def test_db_pool_settings_reject_unsafe_values():
+    with pytest.raises(ValidationError):
+        Settings(db_pool_size=0)
+    with pytest.raises(ValidationError):
+        Settings(db_max_overflow=-1)
+    with pytest.raises(ValidationError):
+        Settings(db_pool_timeout_seconds=0)
+    with pytest.raises(ValidationError):
+        Settings(db_connect_timeout_seconds=0)
+    with pytest.raises(ValidationError):
+        Settings(db_statement_timeout_ms=-1)
+
+
+def test_engine_kwargs_default_omits_statement_timeout():
+    from db import _engine_kwargs
+
+    kw = _engine_kwargs(Settings())
+    assert kw["pool_size"] == 5
+    assert kw["max_overflow"] == 10
+    assert kw["pool_timeout"] == 10.0
+    assert kw["connect_args"] == {"connect_timeout": 5}
+    assert kw["pool_pre_ping"] is True
+
+
+def test_engine_kwargs_maps_db_settings_and_statement_timeout():
+    from db import _engine_kwargs
+
+    s = Settings(
+        db_pool_size=7,
+        db_max_overflow=3,
+        db_pool_timeout_seconds=2.5,
+        db_connect_timeout_seconds=9,
+        db_statement_timeout_ms=15000,
+    )
+    from tests.conftest import pgoptions_with
+
+    kw = _engine_kwargs(s)
+    assert kw["pool_size"] == 7
+    assert kw["max_overflow"] == 3
+    assert kw["pool_timeout"] == 2.5
+    # `options` must COMPOSE with any inherited PGOPTIONS (libpq replaces, not
+    # merges); pgoptions_with mirrors that composition.
+    assert kw["connect_args"] == {
+        "connect_timeout": 9,
+        "options": pgoptions_with("statement_timeout=15000"),
+    }

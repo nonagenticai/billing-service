@@ -1235,36 +1235,50 @@ class TestLifespan:
         return REGISTRY.get_sample_value("billing_background_tasks_skipped")
 
     @pytest.mark.timeout(120)
-    async def test_lifespan_no_redis_reports_that_it_skipped_the_loops(
-        self, test_settings, monkeypatch
+    async def test_lifespan_without_redis_still_starts_the_loops(
+        self, test_settings, monkeypatch, db_session_factory
     ):
-        """A pod that boots Redis-less must SAY it has no background tasks.
+        """A non-prod pod that boots Redis-less MUST still create its background loops.
 
-        This test previously asserted nothing at all — CI's vacuous-test guard
-        named it — so the skipped path could stop reporting itself and no test
-        would notice. That matters more now than it did: readiness no longer
-        sheds on Redis, so this pod stays in the Service's endpoint rotation
-        and serves HTTP while running no flush loop, no rollup, no quota
-        resync and no budget watcher, for its entire life. Nothing else in the
-        system reports that. A WARN line is not a control; the gauge is.
+        This test previously asserted the opposite ("no Redis at boot -> loops
+        skipped, billing_background_tasks_skipped=1"). That behaviour was the
+        defect: ``init_redis`` is only called once at boot, so a pod that booted
+        while Redis was briefly down ran no flush loop, no rollup, no quota
+        resync and no budget watcher for its entire life. Every loop accepts a
+        None Redis client and resolves the live client through ``resolve_redis``
+        on each iteration, so the fix starts them regardless and the gauge must
+        publish the healthy 0 once they are created.
         """
+        import asyncio
+
         import observability.metrics as _m
         from main import app, lifespan
 
         monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
-        # POISON IT FIRST. The gauge is initialised to 1, so asserting 1 alone
-        # would also pass if the skipped branch never set it — the test would
-        # be measuring the default, not the code. Starting from the opposite
-        # value means only an explicit `.set(1)` on that path can satisfy it.
-        # This is also a real state: `lifespan` can run again in one process
-        # after a run that started the loops and set 0.
-        _m.background_tasks_skipped.set(0)
-        with patch("main.init_redis", new_callable=AsyncMock, return_value=None):
+        # Poisoned to the opposite value: the 0 must be published by the code,
+        # not inherited.
+        _m.background_tasks_skipped.set(1)
+        with (
+            patch("main.init_redis", new_callable=AsyncMock, return_value=None),
+            patch("main.init_db", new_callable=AsyncMock),
+            patch("main.dispose_engine", new_callable=AsyncMock),
+            patch("main.close_redis", new_callable=AsyncMock),
+            patch("db.get_session_factory", return_value=db_session_factory),
+        ):
             async with lifespan(app):
-                assert self._skipped_gauge() == 1, (
-                    "a pod that started without its background tasks reported "
-                    "billing_background_tasks_skipped=0 — the one signal that "
-                    "this pod is silently doing no background work"
+                tasks = [
+                    t
+                    for t in asyncio.all_tasks()
+                    if t.get_name() in ("consumer", "flush", "rollup")
+                ]
+                assert len(tasks) == 3, (
+                    "a Redis-less non-prod boot must still create the consumer, "
+                    "flush and rollup loops — they resolve Redis per iteration "
+                    "instead of being permanently skipped"
+                )
+                assert self._skipped_gauge() == 0, (
+                    "background tasks started but the gauge still reads "
+                    "skipped — the healthy case must publish an explicit 0"
                 )
 
     def test_background_tasks_skipped_defaults_to_one_before_lifespan(self):

@@ -12,6 +12,7 @@ the new module names.
 
 import asyncio
 import contextlib
+import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 
@@ -58,6 +59,7 @@ from services.rollup_engine import (
     daily_rollup_lag_days,
     drop_old_cost_partitions,
     ensure_cost_event_partitions,
+    ensure_metering_event_partitions,
     late_event_hours,
     metering_hourly_lag_hours,
     missing_daily_dates,
@@ -411,6 +413,22 @@ async def run_flush_loop(
             _log_loop_failure("flush_error_unexpected")
 
 
+def _diagnostic_scan_due(
+    last_scan_mono: float | None, now_mono: float, interval_seconds: float
+) -> bool:
+    """Whether the heavy diagnostic scan group is due on this leader tick.
+
+    Pure decision function so the throttle is unit-testable without a loop:
+    ``last_scan_mono is None`` (first tick of this leadership term), a
+    non-positive interval (throttling disabled), or an elapsed interval.
+    """
+    return (
+        interval_seconds <= 0
+        or last_scan_mono is None
+        or (now_mono - last_scan_mono) >= interval_seconds
+    )
+
+
 async def run_rollup_loop(
     settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
@@ -459,6 +477,16 @@ async def run_rollup_loop(
     # day's rollup and froze the daily tables — gap detection removes that whole
     # failure mode (and fills interior holes a max-watermark can't).
     last_daily_pass: date | None = None
+
+    # Monotonic time of the last heavy diagnostic scan group (attribution audit,
+    # tenant-id divergence, emitter freshness, unregistered/archived tenant
+    # spend). ``None`` = not yet run in this leadership term → the first leader
+    # tick scans immediately. Throttled by
+    # ``settings.diagnostic_scan_interval_seconds`` (default 900s; 0 = every
+    # tick) so the 5-minute rollup cadence is not paying for a licences HTTP
+    # fetch and ledger-wide scans every tick; the 900s cadence stays well inside
+    # the 1800s ``billing:attribution_audit:fresh`` window the alerts gate on.
+    last_diagnostic_scan: float | None = None
 
     # How long the NEXT wait lasts, re-derived every cycle from the leadership
     # verdict: leader → full interval, follower (or a cycle that raised before
@@ -536,6 +564,7 @@ async def run_rollup_loop(
                     # Another replica owns the rollup work; force a fresh gap
                     # scan when this replica next (re)acquires leadership.
                     last_daily_pass = None
+                    last_diagnostic_scan = None
                     continue
 
                 wait_seconds = settings.rollup_interval_seconds
@@ -590,35 +619,15 @@ async def run_rollup_loop(
                     except Exception:
                         logger.warning("metering_hourly_lag_scan_failed", exc_info=True)
 
-                # Licence/tenant coherence + standing budget utilisation. Read
-                # only, leader-only, out of band from the cost flush so it adds
-                # nothing to the hot ingest path. Suppressed on purpose: this is
-                # a measurement, and a measurement must never be able to abort
-                # the rollups it rides along with.
-                try:
-                    await run_attribution_audit(session_factory)
-                except Exception:
-                    logger.warning("attribution_audit_failed", exc_info=True)
-
-                # R15 estate repair — divergent (unregistered) tenant_id spend,
-                # by tenancy.classify_tenant_id's verdict. Same shape as the
-                # audit above: read-only, leader-only, suppressed on purpose
-                # because a measurement must never abort the rollups it rides
-                # along with.
-                try:
-                    await run_tenant_id_divergence_audit(session_factory)
-                except Exception:
-                    logger.warning("tenant_id_divergence_audit_failed", exc_info=True)
-
                 # Is the ledger's anti-truncation guard still attached, and has a
                 # truncate ever been allowed? The control went in after
                 # 2026-09-05 and is armed, but NOTHING watched it -- a sweep of
                 # every Prometheus rule file found zero references to the guard,
                 # the trigger or billing_delete_audit, so the incident rows were
-                # found five days later by going to look. Separately suppressed
-                # from the attribution audit above: these are different
-                # questions, and a failure of one must not cost the other its
-                # pass.
+                # found five days later by going to look. Cheap (two catalog /
+                # small-table queries) and warns on a new unacknowledged TRUNCATE,
+                # so it runs EVERY leader tick rather than in the throttled
+                # diagnostic group below.
                 try:
                     await run_ledger_guard_audit(session_factory)
                 except Exception:
@@ -630,68 +639,105 @@ async def run_rollup_loop(
                 # after billing_cost_events was TRUNCATEd. Every FLOW signal was
                 # green the whole time because ingest resumed immediately.
                 #
-                # On EVERY leader tick, not on the daily pass: the loss this
-                # detects is instantaneous and was already invisible for six days
-                # once. A daily cadence would re-buy up to 24h of that blindness
-                # for nothing — the measurement is one `min(created_at)` aggregate.
-                #
-                # Separately suppressed from the audits above, for the reason each
-                # of them is: these are different questions, and a failure of one
-                # must not cost another its pass. A measurement may never abort the
-                # rollups it rides with.
+                # On EVERY leader tick, not on the daily pass, and NOT throttled:
+                # the loss this detects is instantaneous and was already invisible
+                # for six days once. The measurement is one `min(created_at)`
+                # aggregate over the oldest partition.
                 try:
                     await cost_events_oldest_age_seconds(session_factory)
                 except Exception:
                     logger.warning("cost_events_oldest_age_scan_failed", exc_info=True)
 
-                # Per-emitter ledger freshness. Publishes a LAST-SEEN TIMESTAMP per
-                # (service_key, provider) read from billing_cost_events itself, so an
-                # emitter that dies is visible even though no pod-local counter for it
-                # ever moves again. The existing per-pod
-                # billing_cost_events_by_service_total cannot answer this: it is born
-                # at pod start and had series for only 6 of the ledger's 12 service
-                # keys when measured, so "no series" and "dead emitter" are the same
-                # reading. Leader-gated like its neighbours; a follower publishes
-                # NOTHING rather than a zero, so consumers must aggregate with max().
-                try:
-                    async with session_factory() as freshness_session:
-                        await publish_emitter_freshness(freshness_session)
-                except Exception:
-                    logger.warning("emitter_freshness_scan_failed", exc_info=True)
+                # ── HEAVY DIAGNOSTIC SCANS, THROTTLED ────────────────────────
+                # Attribution audit (a licences HTTP fetch plus several
+                # ledger-wide queries), tenant-id divergence, emitter freshness
+                # (group-by over all cost partitions) and the two tenant-spend
+                # scans ran on EVERY 5-minute leader tick. They are measurements,
+                # not the billing path, and their gauges tolerate a slower
+                # cadence: ``billing:attribution_audit:fresh`` is 1800s and the
+                # emitter-silence ledger guard is 24h. Run the group on the first
+                # leader tick (last_diagnostic_scan is None), on a new leader
+                # (reset on follower), and whenever the interval has elapsed.
+                now_mono = time.monotonic()
+                run_diagnostics = _diagnostic_scan_due(
+                    last_diagnostic_scan,
+                    now_mono,
+                    settings.diagnostic_scan_interval_seconds,
+                )
+                if run_diagnostics:
+                    # Record the attempt even if one scan raises (each is
+                    # suppressed on its own) so a failing scan does not hammer
+                    # the tick cadence.
+                    last_diagnostic_scan = now_mono
 
-                # Spend sitting on tenant ids the licences registry does not vouch
-                # for — money invoiceable to nobody. Read from the LEDGER, not from
-                # a counter, for the same reason as its neighbour above:
-                # `billing_tenant_unregistered_total` is per-pod-lifetime and read
-                # 0 on both replicas on 2026-09-12 while the ledger carried $22.89
-                # over 903 rows on three such ids, because they last emitted three
-                # days before the pods started. A restart erased the only
-                # instrument that could report a standing condition. Leader-gated
-                # like its neighbours; a follower publishes NOTHING rather than a
-                # zero, so consumers must aggregate with max(). Reporting only —
-                # it never rejects, because resolution deliberately fails open.
-                try:
-                    async with session_factory() as unregistered_session:
-                        await publish_unregistered_tenant_spend(unregistered_session)
-                except Exception:
-                    logger.warning("unregistered_tenant_spend_scan_failed", exc_info=True)
+                    # Licence/tenant coherence + standing budget utilisation. Read
+                    # only, leader-only, out of band from the cost flush so it adds
+                    # nothing to the hot ingest path. Suppressed on purpose: this is
+                    # a measurement, and a measurement must never be able to abort
+                    # the rollups it rides along with.
+                    try:
+                        await run_attribution_audit(session_factory)
+                    except Exception:
+                        logger.warning("attribution_audit_failed", exc_info=True)
 
-                # Spend billed against a tenant `cost_flusher` flagged
-                # `billed_while_archived` — real money for compute already
-                # spent on an account the licences registry says is archived.
-                # Read from the LEDGER, not from
-                # `billing_cost_events_billed_while_archived_total`, for the
-                # same reason as its neighbour above: that counter is
-                # per-pod-lifetime and reads 0 after every restart regardless
-                # of what the ledger holds. Leader-gated like its neighbours;
-                # a follower publishes NOTHING rather than a zero, so
-                # consumers must aggregate with max(). Reporting only — it
-                # never rejects, because the flusher already made that call.
-                try:
-                    async with session_factory() as archived_session:
-                        await publish_archived_tenant_spend(archived_session)
-                except Exception:
-                    logger.warning("archived_tenant_spend_scan_failed", exc_info=True)
+                    # R15 estate repair — divergent (unregistered) tenant_id spend,
+                    # by tenancy.classify_tenant_id's verdict. Same shape as the
+                    # audit above: read-only, leader-only, suppressed on purpose
+                    # because a measurement must never abort the rollups it rides
+                    # along with.
+                    try:
+                        await run_tenant_id_divergence_audit(session_factory)
+                    except Exception:
+                        logger.warning("tenant_id_divergence_audit_failed", exc_info=True)
+
+                    # Per-emitter ledger freshness. Publishes a LAST-SEEN TIMESTAMP per
+                    # (service_key, provider) read from billing_cost_events itself, so an
+                    # emitter that dies is visible even though no pod-local counter for it
+                    # ever moves again. The existing per-pod
+                    # billing_cost_events_by_service_total cannot answer this: it is born
+                    # at pod start and had series for only 6 of the ledger's 12 service
+                    # keys when measured, so "no series" and "dead emitter" are the same
+                    # reading. Leader-gated like its neighbours; a follower publishes
+                    # NOTHING rather than a zero, so consumers must aggregate with max().
+                    try:
+                        async with session_factory() as freshness_session:
+                            await publish_emitter_freshness(freshness_session)
+                    except Exception:
+                        logger.warning("emitter_freshness_scan_failed", exc_info=True)
+
+                    # Spend sitting on tenant ids the licences registry does not vouch
+                    # for — money invoiceable to nobody. Read from the LEDGER, not from
+                    # a counter, for the same reason as its neighbour above:
+                    # `billing_tenant_unregistered_total` is per-pod-lifetime and read
+                    # 0 on both replicas on 2026-09-12 while the ledger carried $22.89
+                    # over 903 rows on three such ids, because they last emitted three
+                    # days before the pods started. A restart erased the only
+                    # instrument that could report a standing condition. Leader-gated
+                    # like its neighbours; a follower publishes NOTHING rather than a
+                    # zero, so consumers must aggregate with max(). Reporting only —
+                    # it never rejects, because resolution deliberately fails open.
+                    try:
+                        async with session_factory() as unregistered_session:
+                            await publish_unregistered_tenant_spend(unregistered_session)
+                    except Exception:
+                        logger.warning("unregistered_tenant_spend_scan_failed", exc_info=True)
+
+                    # Spend billed against a tenant `cost_flusher` flagged
+                    # `billed_while_archived` — real money for compute already
+                    # spent on an account the licences registry says is archived.
+                    # Read from the LEDGER, not from
+                    # `billing_cost_events_billed_while_archived_total`, for the
+                    # same reason as its neighbour above: that counter is
+                    # per-pod-lifetime and reads 0 after every restart regardless
+                    # of what the ledger holds. Leader-gated like its neighbours;
+                    # a follower publishes NOTHING rather than a zero, so
+                    # consumers must aggregate with max(). Reporting only — it
+                    # never rejects, because the flusher already made that call.
+                    try:
+                        async with session_factory() as archived_session:
+                            await publish_archived_tenant_spend(archived_session)
+                    except Exception:
+                        logger.warning("archived_tenant_spend_scan_failed", exc_info=True)
 
                 # FIX A1: age-bound BOTH ingest streams every leader tick (cheap +
                 # idempotent), independent of whether a daily roll happened, so
@@ -777,6 +823,12 @@ async def run_rollup_loop(
                 # built, so the daily pass drives it (idempotent CREATE IF NOT EXISTS).
                 await ensure_cost_event_partitions(
                     session_factory, settings.cost_partition_months_ahead
+                )
+                # Same rolling runway for the metering ledger (alembic 0064):
+                # billing_metering_events is monthly RANGE-partitioned now, and an
+                # INSERT into a month with no partition hard-fails.
+                await ensure_metering_event_partitions(
+                    session_factory, settings.metering_partition_months_ahead
                 )
 
                 # Daily pass rolls the UNION of two date sets, both bounded by floor
@@ -889,8 +941,9 @@ async def run_rollup_loop(
                     await cleanup_old_budget_overage_alerts(session_factory)
                     # cost_events retention is partition-native: DROP whole aged
                     # partitions (instant reclaim, no dead-tuple bloat) rather than
-                    # row-DELETE a 100MB+ table. metering_events (plain table) stays
-                    # on DELETE inside cleanup_old_events above.
+                    # row-DELETE a 100MB+ table. metering_events has the same
+                    # monthly partitions since alembic 0064 (cleanup_old_events
+                    # delegates to drop_old_metering_event_partitions).
                     await drop_old_cost_partitions(session_factory, settings.retention_days)
                     # The per-actor rollup has its OWN, far longer window and is
                     # purged on the SAME tick — deliberately adjacent to the

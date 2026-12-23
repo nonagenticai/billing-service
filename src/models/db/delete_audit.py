@@ -32,7 +32,9 @@ cleanup. Measured against the actual delete paths in this service:
   partition). ``DROP TABLE`` fires no row or statement DELETE trigger, so
   retention is invisible to this control by construction. Every audited DELETE
   on cost_events is therefore already anomalous.
-* ``billing_metering_events`` — retention IS a row DELETE
+* ``billing_metering_events`` — retention WAS a row DELETE until alembic 0064
+  made it monthly RANGE-partitioned; DROP of an aged partition is invisible to
+  this control by construction, same as cost_events
   (``rollup_engine.cleanup_old_events``: ``DELETE ... WHERE created_at <
   cutoff``). This is the real amplifier, and it is a SINGLE statement that may
   remove many thousands of rows.

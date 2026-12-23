@@ -116,12 +116,14 @@ from .invoice_immutability import (
 )
 from .invoices import INVOICE_STATUSES, BillingInvoice, BillingInvoiceCounter
 
-# Sorted here by ruff's isort, and unlike .truncate_guard / .unrolled_guard this
-# module carries NO import-order constraint: its after_create listener hangs off
-# MeteringEvent.__table__ and replaces no other module's function
-# (billing_metering_events has no partition-minting function to extend). If that
-# ever changes -- e.g. the table is partitioned and gains a minting function --
-# re-read the ordering comments below before moving this line.
+# Sorted here by ruff's isort. Its after_create listener hangs off
+# MeteringEvent.__table__, installs the metering state-gate function and (since
+# alembic 0064) the metering partition-minting function
+# ``create_metering_events_partition_for``. Unlike the cost-ledger modules it
+# does NOT replace ``create_cost_events_partition_for``, so its position among
+# the truncate controls is not load-bearing; the minting function it installs is
+# only reachable when the table is partitioned (alembic schema), not under
+# create_all.
 from .metering_unrolled_guard import (
     ALLOW_UNROLLED_METERING_TRUNCATE_GUC,
     ALLOW_UNROLLED_METERING_TRUNCATE_VALUE,
@@ -136,6 +138,7 @@ from .rollups import (
     MeteringDaily,
     MeteringHourly,
     MeteringMonthlyUsage,
+    RollupDailyState,
 )
 from .tenant_id_divergence import TenantIdDivergenceAudit
 
@@ -224,6 +227,7 @@ __all__ = [
     "MeteringEvent",
     "MeteringHourly",
     "MeteringMonthlyUsage",
+    "RollupDailyState",
     "MoneyBudget",
     "MoneyBudgetAdjustment",
     "ProcessedCostEventKey",
