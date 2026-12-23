@@ -1017,17 +1017,19 @@ class Settings(BaseSettings):
         ),
     )
     ledger_truncate_acknowledged_through: datetime | None = Field(
-        default=datetime(2026, 12, 1, 11, 57, 32, 118136, tzinfo=UTC),
+        default=datetime(2026, 12, 23, 9, 57, 2, 661695, tzinfo=UTC),
         description=(
             "High-water mark for ALLOWED ledger TRUNCATEs a human has already "
             "investigated. ledger_guard_audit warns only on billing_delete_audit "
             "TRUNCATE rows with ts AFTER this instant; the all-time gauge "
             "billing_delete_audit_rows{operation='TRUNCATE'} is unaffected. The "
-            "default is the exact ts of the last known TRUNCATE row (2026-12-01 "
-            "11:57:32.118136Z, row id 425: the operator pre-PG19-upgrade purge of "
-            "audit history, no live users; alongside the historical incidents "
-            "2026-09-05 + 2026-09-17). Move it forward only after investigating a "
-            "newer one; null = warn on every TRUNCATE row ever recorded."
+            "default is the exact ts of the last known TRUNCATE row (2026-12-23 "
+            "09:57:02.661695Z, row id 934: the owner-approved wipe of "
+            "pre-measurement billing/metering history, no paying customers; "
+            "alongside the historical incidents 2026-09-05 + 2026-09-17 and the "
+            "2026-12-01 pre-PG19-upgrade purge). Move it forward only after "
+            "investigating a newer one; null = warn on every TRUNCATE row ever "
+            "recorded."
         ),
     )
     quota_config_sync_enabled: bool = Field(
