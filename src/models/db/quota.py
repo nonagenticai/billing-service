@@ -51,7 +51,9 @@ class RequestQuotaConfig(Base):
     # deliberate: the DB type is uuid while Python keeps receiving/binding `str`, so
     # every existing comparison, log line and JSON serialisation keeps working.
     tenant_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), nullable=False)
-    quota_monthly: Mapped[int] = mapped_column(Integer, nullable=False)
+    # NULL = UNLIMITED (migration 0065). The row still exists, because the licence
+    # resolver attributes spend through it.
+    quota_monthly: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # WHICH APP this licence covers, mirrored from the licences service
     # (``InternalLicenseResponse.app``) by the sync-from-licenses reconcile.
     #
@@ -103,8 +105,8 @@ class RequestQuotaConfig(Base):
     )
 
     # ``quota_monthly >= 0`` — a configured **0 means block-all** (a zero-allowance
-    # / suspended plan), NOT unlimited. "Unlimited" is the ABSENCE of a row / a
-    # NULL limit (``check_quota`` returns ``over_quota=False`` only when the limit
+    # / suspended plan), NOT unlimited. "Unlimited" is a NULL limit (or no
+    # row at all) (``check_quota`` returns ``over_quota=False`` only when the limit
     # is ``None``). Negatives are still rejected. The constraint was ``> 0`` until
     # a 0 became a first-class block-all value; renamed from
     # ``ck_request_quota_positive`` (migration 0008).

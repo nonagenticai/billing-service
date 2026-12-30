@@ -237,13 +237,13 @@ def test_the_extractor_is_not_blind() -> None:
     # Positive controls on every field a round of this PR shipped blind to.
     # Line numbers were re-pinned when the Redis budget- and quota-key writers
     # were removed; the READS they point at are unchanged.
-    assert "src/routers/budget.py:1127" in derived["app.id"]
-    assert "src/routers/budget.py:1128" in derived["app.name"]
-    assert "src/routers/quota.py:190" in derived["plan.id"]
-    assert "src/routers/quota.py:200" in derived["plan.quota_monthly"]
+    assert "src/routers/budget.py:1140" in derived["app.id"]
+    assert "src/routers/budget.py:1141" in derived["app.name"]
+    assert "src/routers/quota.py:191" in derived["plan.id"]
+    assert "src/routers/quota.py:201" in derived["plan.quota_monthly"]
     # The per-licence overrides must be seen at the sync writer, not only the readers.
-    assert "src/routers/budget.py:1006" in derived["token_budget_override"]
-    assert "src/routers/budget.py:1075" in derived["quota_override"]
+    assert "src/routers/budget.py:1008" in derived["token_budget_override"]
+    assert "src/routers/budget.py:1081" in derived["quota_override"]
 
 
 def test_conduit_exemptions_are_still_earned(tmp_path: Path) -> None:

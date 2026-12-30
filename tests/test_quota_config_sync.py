@@ -98,6 +98,23 @@ class TestRepairOnce:
         # Never creates a row: provisioning owns creation.
         assert await _mirrored(db_session_factory, unmirrored) is None
 
+    async def test_an_unlimited_quota_clears_the_limit_and_back(
+        self, db_session, db_session_factory
+    ):
+        lic = uuid.uuid4()
+        await _seed(db_session, lic, 1_000)
+        for quota, repaired in ((None, [lic]), (None, []), (7, [lic])):
+            assert (
+                await qcs.repair_quota_config_values_once(
+                    _settings(),
+                    db_session_factory,
+                    None,
+                    client=_client([_lic(lic, plan_quota=quota)]),
+                )
+                == repaired
+            )
+            assert await _mirrored(db_session_factory, lic) == quota
+
     async def test_a_second_tick_is_a_no_op(self, db_session, db_session_factory):
         lic = uuid.uuid4()
         await _seed(db_session, lic, 1_000_000)

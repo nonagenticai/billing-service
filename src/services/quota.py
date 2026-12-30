@@ -21,7 +21,7 @@ async def upsert_request_quota_config(
     session: AsyncSession,
     license_id: uuid.UUID,
     tenant_id: str,
-    quota_monthly: int,
+    quota_monthly: int | None,
     app_id: uuid.UUID | None = None,
     app_name: str | None = None,
     status: str | None = None,
@@ -220,17 +220,17 @@ class QuotaValueDivergence(NamedTuple):
     should be. Both are carried so an operator can tell WHICH WAY the drift goes
     without a second query -- ``expected > mirrored`` is a provisioned limit that
     the plan is about to raise, ``expected < mirrored`` is a plan limit that some
-    writer has already overshot.
+    writer has already overshot. ``None`` is unlimited.
     """
 
     license_id: uuid.UUID
-    mirrored: int
-    expected: int
+    mirrored: int | None
+    expected: int | None
 
 
 async def snapshot_quota_config_values(
     session: AsyncSession,
-) -> dict[uuid.UUID, int]:
+) -> dict[uuid.UUID, int | None]:
     """Read every mirrored ``quota_monthly``, keyed by licence. READ-ONLY.
 
     ⛔ MUST be called BEFORE the caller's own upsert loop, and that ordering is
@@ -256,8 +256,8 @@ async def snapshot_quota_config_values(
 
 def record_quota_config_value_drift(
     *,
-    expected_quota_monthly: Mapping[uuid.UUID, int],
-    mirror_quota_before: Mapping[uuid.UUID, int],
+    expected_quota_monthly: Mapping[uuid.UUID, int | None],
+    mirror_quota_before: Mapping[uuid.UUID, int | None],
     sample_limit: int = 10,
 ) -> tuple[int, list[QuotaValueDivergence]]:
     """Compare the mirrored LIMIT against the upstream plan limit, READ-ONLY.
@@ -345,8 +345,8 @@ async def record_quota_config_drift(
     *,
     known_license_ids: set[uuid.UUID],
     active_license_ids: set[uuid.UUID],
-    expected_quota_monthly: Mapping[uuid.UUID, int] | None = None,
-    mirror_quota_before: Mapping[uuid.UUID, int] | None = None,
+    expected_quota_monthly: Mapping[uuid.UUID, int | None] | None = None,
+    mirror_quota_before: Mapping[uuid.UUID, int | None] | None = None,
     sample_limit: int = 10,
 ) -> tuple[int, int]:
     """Measure and publish how far the mirror has drifted, READ-ONLY.
@@ -433,8 +433,8 @@ def record_quota_config_sync_success() -> None:
 async def resolve_quota_limits(
     license_ids: list[uuid.UUID],
     session: AsyncSession,
-) -> dict[uuid.UUID, int]:
-    """Load durable request-quota limits for a batch of licenses.
+) -> dict[uuid.UUID, int | None]:
+    """Load durable request-quota limits for a batch of licenses (NULL = unlimited).
 
     The durable ``request_quota_config`` row is the source of truth for a
     license's configured monthly quota; callers fall back to the licenses-service

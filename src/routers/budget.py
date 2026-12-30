@@ -51,7 +51,7 @@ from services.budget import (
 )
 from services.budget_debit import _select_active_budgets
 from services.budget_period import effective_consumed, period_anchor
-from services.licence_limits import effective_limit
+from services.licence_limits import effective_limit, licence_budget_cap
 from services.quota import (
     mark_quota_config_status,
     record_quota_config_drift,
@@ -1002,11 +1002,15 @@ async def sync_from_licenses(
                     # rewritten to the plan's 50,000,000). Absent/None override
                     # (older licences deploy) → plan value, exactly as before.
                     # See services.licence_limits.
-                    token_budget = effective_limit(
-                        lic.get("token_budget_override"),
-                        plan.get("token_budget_monthly"),
-                        field="token_budget_override",
-                        license_id=lic_id,
+                    token_budget = licence_budget_cap(
+                        plan.get("code"),
+                        effective_limit(
+                            lic.get("token_budget_override"),
+                            plan.get("token_budget_monthly"),
+                            field="token_budget_override",
+                            license_id=lic_id,
+                        ),
+                        plan_states_budget="token_budget_monthly" in plan,
                     )
                     # `is not None and >= 0`, NOT a truthiness test. A plan
                     # suspended to token_budget_monthly=0 is a ZERO-ALLOWANCE
@@ -1019,9 +1023,11 @@ async def sync_from_licenses(
                     # stale million-token row active forever (the active-id
                     # bookkeeping above deliberately spares it from the orphan
                     # reconcile) and kept spending against a budget its plan no
-                    # longer grants. "Unlimited" is the ABSENCE of the field
-                    # (None → skip), never a 0.
-                    if token_budget is not None and token_budget >= 0:
+                    # longer grants. An UNLIMITED plan (explicit null) had the
+                    # same defect: it was skipped, so the old finite cap stayed.
+                    # `licence_budget_cap` turns it into the unlimited cap; None
+                    # here means this licence owes no budget row of its own.
+                    if token_budget is not None:
                         # SKIP-AND-COUNT, never raise out of this loop. The guard
                         # in `budget_crud` refuses a budget whose tenant no
                         # registry vouches for, and on THIS path that refusal must
@@ -1084,7 +1090,13 @@ async def sync_from_licenses(
                     # request_quota_config row, so the license was served as
                     # UNLIMITED — the exact fail-open #68 set out to close, one
                     # layer upstream.
-                    if quota_monthly is not None and quota_monthly >= 0:
+                    #
+                    # An explicit null is UNLIMITED and is written as NULL: the
+                    # row must exist, because the licence resolver attributes
+                    # spend through it. A field the payload does not carry at
+                    # all is not a statement about the limit → no write.
+                    quota_stated = quota_monthly is not None or "quota_monthly" in plan
+                    if quota_stated and (quota_monthly is None or quota_monthly >= 0):
                         # Persist the request_quota_config row — the only copy of
                         # the limit; GET /api/quota/check reads it.
                         # tenant_id is guaranteed here to be a canonical tenant
@@ -1112,7 +1124,8 @@ async def sync_from_licenses(
                         #
                         # ⚠️ COUPLING, stated rather than discovered later: the
                         # app is only recorded on licences that reach this
-                        # branch, i.e. those carrying a plan quota. Measured
+                        # branch, i.e. those whose plan states a quota
+                        # (a null one counts). Measured
                         # 2026-08-27 that is ALL 163 active licences, so coverage
                         # is currently complete -- but a licence with no plan
                         # quota would be silently unresolvable rather than

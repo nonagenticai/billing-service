@@ -53,9 +53,9 @@ logger = structlog.stdlib.get_logger(__name__)
 # guard is `cap >= 0` so a 0 cap enforces `(consumed + reserved + req) > 0`,
 # rejecting any non-zero request. Previously the guard was `cap > 0`, which
 # SKIPPED the cap check entirely at cap==0 and silently served it as unlimited.
-# "Unlimited" is expressed upstream by the ABSENCE of an active budget
-# (`no_active_budget` short-circuits reserve_budget before the Lua runs), never
-# by a 0 cap.
+# "Unlimited" is an ACTIVE budget at `licence_limits.UNLIMITED_TOKEN_BUDGET_CAP`,
+# never a missing one (a tenant with no active budget is refused as
+# `no_active_budget` before the Lua runs) and never a 0 cap.
 #
 # ⚠️ cap==0 is REACHABLE. This comment used to claim the opposite — "no write
 # path ever persists a 0/negative budget_tokens (domain `Field(gt=0)` on create
