@@ -257,6 +257,8 @@ SERVICE_KEY_MAP: dict[str, str] = {
     # /v1/chat/completions and /v1/ocr alone cannot identify a modality host.
     # ``speech`` is only the licence app_key for /tts/ and /asr/, not their
     # billing service key (route-registry: metering_service_key tts / asr).
+    # /embedding/ serves embeddings and reranking on the /vlm/ host.
+    "/embedding": "embedding",
     "/vlm": "vlm",
     "/ocr": "ocr",
     "/tts": "tts",
