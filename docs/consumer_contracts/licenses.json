@@ -21,7 +21,7 @@
     },
     {
       "schema": "QuotaConfigRequest",
-      "sha256": "121327d18b846e5f7926be3c7fc1cacfa0472c36a290d4826915b35e65070b33"
+      "sha256": "60f7994eda769a6e12b750a558316ae111954626ffe575ea98b4b2f6f85db3af"
     },
     {
       "schema": "TokenBudgetCreate",

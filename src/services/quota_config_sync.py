@@ -21,7 +21,8 @@ disagree.
 It never inserts a row (creation stays with provisioning / the manual sync,
 which know the tenant and app) and never deletes or deactivates one (that is
 the manual sync's and the reconcile loop's gated job). So turning it on cannot
-widen enforcement to a licence nobody configured, nor remove a limit.
+widen enforcement to a licence nobody configured. It clears a limit only where the
+registry states an unlimited quota (explicit null).
 
 Leader-elected on its own advisory lock (``QUOTA_CONFIG_SYNC_LOCK_KEY``) so two
 replicas never both fetch the registry and write the same rows. The first tick
@@ -81,7 +82,7 @@ async def repair_quota_config_values_once(
         for lid, quota in lifecycle.plan_quota_monthly.items()
         if lid in lifecycle.active_ids
     }
-    repaired: list[tuple[uuid.UUID, int, int]] = []
+    repaired: list[tuple[uuid.UUID, int | None, int | None]] = []
     if expected:
         async with session_factory() as session:
             rows = await session.execute(
@@ -103,7 +104,8 @@ async def repair_quota_config_values_once(
                         .where(
                             RequestQuotaConfig.license_id == license_id,
                             RequestQuotaConfig.status == _ACTIVE,
-                            RequestQuotaConfig.quota_monthly == mirrored,
+                            # NULL (unlimited) on either side must compare as a value.
+                            RequestQuotaConfig.quota_monthly.is_not_distinct_from(mirrored),
                         )
                         .values(quota_monthly=want)
                     ),

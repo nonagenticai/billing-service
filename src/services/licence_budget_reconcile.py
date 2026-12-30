@@ -171,7 +171,7 @@ class LicenceLifecycle:
         protected_ids: set[uuid.UUID],
         non_active_count: int,
         unreadable_count: int,
-        plan_quota_monthly: dict[uuid.UUID, int] | None = None,
+        plan_quota_monthly: dict[uuid.UUID, int | None] | None = None,
     ) -> None:
         self.active_ids = active_ids
         self.protected_ids = protected_ids
@@ -241,7 +241,7 @@ async def _fetch_licence_lifecycle(
 
     active_ids: set[uuid.UUID] = set()
     protected_ids: set[uuid.UUID] = set()
-    plan_quota_monthly: dict[uuid.UUID, int] = {}
+    plan_quota_monthly: dict[uuid.UUID, int | None] = {}
     non_active_count = 0
     unreadable_count = 0
 
@@ -288,7 +288,12 @@ async def _fetch_licence_lifecycle(
             field="quota_override",
             license_id=raw_id,
         )
-        if isinstance(raw_quota, int) and not isinstance(raw_quota, bool) and raw_quota >= 0:
+        if raw_quota is None:
+            # Explicit null = UNLIMITED, a value the mirror must agree with (NULL).
+            # An absent field states nothing and stays omitted.
+            if isinstance(plan, dict) and "quota_monthly" in plan:
+                plan_quota_monthly[lic_uuid] = None
+        elif isinstance(raw_quota, int) and not isinstance(raw_quota, bool) and raw_quota >= 0:
             plan_quota_monthly[lic_uuid] = raw_quota
 
         raw_status = lic.get("status")

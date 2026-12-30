@@ -27,8 +27,9 @@ SEMANTICS (kept identical to the existing writers):
   apply to the plan value.
 * ``None`` / absent override (an older licences deploy that does not send the
   field, or no override set) falls back to the plan value EXACTLY as before —
-  returned raw, so callers keep their own ``is not None and >= 0`` guard and
-  "unlimited" stays the ABSENCE of the plan field.
+  returned raw. ``None`` then means UNLIMITED; what that writes is decided by
+  :func:`licence_budget_cap` for tokens, and is a NULL ``quota_monthly`` for
+  requests.
 * A malformed override (negative, bool, non-int) is ignored with a warning and
   the plan value is used: honouring it would either fail open or crash a
   reconcile loop over one bad row.
@@ -42,6 +43,16 @@ import structlog
 
 logger = structlog.stdlib.get_logger(__name__)
 
+#: The cap an UNLIMITED licence holds. It must be a real ACTIVE row: a tenant
+#: with no active budget is refused as ``no_active_budget``. Same value as
+#: licences' ``UNLIMITED_TOKEN_BUDGET_CAP``, or the two writers would fight.
+UNLIMITED_TOKEN_BUDGET_CAP = 1_500_000_000_000_000
+
+#: A plan whose NULL budget means "draws from the tenant's own budget", not
+#: "unlimited". Caps are summed per tenant, so an unlimited row for one of these
+#: licences would lift the limit of the whole tenant.
+TENANT_POOLED_PLAN_CODE = "tenant-pooled"
+
 
 def effective_limit(override: Any, plan_value: Any, *, field: str, license_id: Any = None) -> Any:
     """``override`` if it is a non-negative int (0 included), else ``plan_value`` raw."""
@@ -51,3 +62,17 @@ def effective_limit(override: Any, plan_value: Any, *, field: str, license_id: A
         return override
     logger.warning("licence_override_ignored_malformed", license_id=license_id, field=field)
     return plan_value
+
+
+def licence_budget_cap(plan_code: Any, effective_budget: Any, *, plan_states_budget: bool) -> Any:
+    """The ``budget_tokens`` a licence must hold in billing, or ``None`` for no row.
+
+    ``plan_states_budget`` is whether the payload carried ``token_budget_monthly``
+    at all. An explicit null is unlimited; a MISSING field is an upstream we did
+    not understand, and must never be read as "no limit".
+    """
+    if effective_budget is not None:
+        return effective_budget if effective_budget >= 0 else None
+    if not plan_states_budget or plan_code == TENANT_POOLED_PLAN_CODE:
+        return None
+    return UNLIMITED_TOKEN_BUDGET_CAP

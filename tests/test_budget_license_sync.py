@@ -968,3 +968,86 @@ class TestSyncHonoursPerLicenceOverrides:
             100_000
         ]
         assert _read_quota_config_sync(db_url, lic_id) == 10
+
+
+class TestSyncUnlimitedLicences:
+    """An explicit null limit is UNLIMITED: the old finite limits must not survive it."""
+
+    _sync = staticmethod(TestSyncHonoursPerLicenceOverrides._sync)
+
+    @staticmethod
+    def _quota_rows(db_url: str, lic_id: uuid.UUID) -> list[tuple]:
+        import psycopg
+
+        with psycopg.connect(db_url.replace("+psycopg", "")) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT quota_monthly, app_key FROM request_quota_config WHERE license_id = %s",
+                (str(lic_id),),
+            )
+            return cur.fetchall()
+
+    @staticmethod
+    def _licence(lic_id: uuid.UUID, code: str, budget: int | None, quota: int | None) -> dict:
+        return {
+            "id": str(lic_id),
+            "tenant_id": T("t-unlimited"),
+            "status": "active",
+            "app": {"id": str(uuid.uuid4()), "key": "demo", "name": "Demo"},
+            "plan": {"code": code, "token_budget_monthly": budget, "quota_monthly": quota},
+        }
+
+    @pytest.mark.unit
+    def test_moving_to_unlimited_lifts_the_cap_and_keeps_the_quota_row(self, app_client, db_engine):
+        import os
+
+        lic_id = uuid.uuid4()
+        self._sync(app_client, self._licence(lic_id, "standard", 50_000_000, 1_000))
+        self._sync(app_client, self._licence(lic_id, "unlimited", None, None))
+
+        db_url = os.environ["DATABASE_URL"]
+        assert [r["budget_tokens"] for r in _read_budgets_for_license_sync(db_url, lic_id)] == [
+            1_500_000_000_000_000
+        ]
+        # The row survives with no limit: spend is attributed to the licence through it.
+        assert self._quota_rows(db_url, lic_id) == [(None, "demo")]
+        check = app_client.get("/api/quota/check", params={"license_id": str(lic_id)})
+        assert check.status_code == 200, check.text
+        assert check.json()["data"]["over_quota"] is False
+
+    @pytest.mark.unit
+    def test_a_tenant_pooled_licence_gets_no_budget_of_its_own(self, app_client, db_engine):
+        import os
+
+        lic_id = uuid.uuid4()
+        self._sync(app_client, self._licence(lic_id, "tenant-pooled", None, 1_000))
+
+        db_url = os.environ["DATABASE_URL"]
+        assert _read_budgets_for_license_sync(db_url, lic_id) == []
+        assert self._quota_rows(db_url, lic_id) == [(1_000, "demo")]
+
+    @pytest.mark.unit
+    def test_missing_limit_fields_are_not_read_as_unlimited(self, app_client, db_engine):
+        import os
+
+        lic_id = uuid.uuid4()
+        lic = self._licence(lic_id, "standard", 50_000_000, 1_000)
+        self._sync(app_client, lic)
+        self._sync(app_client, {**lic, "plan": {"code": "standard"}})
+
+        db_url = os.environ["DATABASE_URL"]
+        assert [r["budget_tokens"] for r in _read_budgets_for_license_sync(db_url, lic_id)] == [
+            50_000_000
+        ]
+        assert self._quota_rows(db_url, lic_id) == [(1_000, "demo")]
+
+    @pytest.mark.unit
+    def test_the_config_route_stores_null_but_refuses_an_omitted_limit(self, app_client, db_engine):
+        import os
+
+        lic_id = uuid.uuid4()
+        body = {"license_id": str(lic_id), "tenant_id": T("t-unlimited")}
+        refused = app_client.post("/api/quota/config", json=body)
+        assert refused.status_code == 422, refused.text
+        stored = app_client.post("/api/quota/config", json={**body, "quota_monthly": None})
+        assert stored.status_code == 201, stored.text
+        assert self._quota_rows(os.environ["DATABASE_URL"], lic_id) == [(None, None)]

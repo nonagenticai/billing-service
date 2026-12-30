@@ -34,11 +34,12 @@ router = APIRouter(prefix="/api/quota", tags=["quota"])
 class QuotaConfigRequest(BaseModel):
     license_id: str
     # ``ge=0``: a configured **0 means block-all** (a zero-allowance / suspended
-    # plan), not unlimited. Unlimited is the ABSENCE of a config (no row / NULL
-    # limit), never a stored 0. Negatives stay rejected. Was ``gt=0``, which made
+    # plan), not unlimited. Unlimited is an EXPLICIT null, never a stored 0; the
+    # field stays required so an omitted limit cannot be read as "no limit".
+    # Negatives stay rejected. Was ``gt=0``, which made
     # a genuine block-all unrepresentable and left 0 to leak through as a
     # cap==0=unlimited signal.
-    quota_monthly: int = Field(ge=0)
+    quota_monthly: int | None = Field(ge=0)
     # Required (min_length=1): the durable row's tenant_id is NOT NULL (a
     # NULL/absent tenant-of-record is cross-tenant-readable — see the model
     # docstring and migration 0007). Enforcing it here turns a tenant-less
@@ -230,7 +231,7 @@ async def set_quota_config(
     data: QuotaConfigRequest,
     session: AsyncSession = Depends(get_session),
     _user: dict = Depends(require_internal),
-) -> dict[str, str]:
+) -> dict[str, str | None]:
     """Persist a license's request quota limit (``request_quota_config``)."""
     try:
         uuid.UUID(data.license_id)
@@ -265,7 +266,11 @@ async def set_quota_config(
         app_name=data.app_name,
     )
     await session.commit()
-    return {"status": "ok", "license_id": data.license_id, "quota_monthly": str(data.quota_monthly)}
+    return {
+        "status": "ok",
+        "license_id": data.license_id,
+        "quota_monthly": None if data.quota_monthly is None else str(data.quota_monthly),
+    }
 
 
 @router.delete(

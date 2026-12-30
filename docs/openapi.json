@@ -6248,9 +6248,16 @@
             "type": "string"
           },
           "quota_monthly": {
-            "minimum": 0.0,
-            "title": "Quota Monthly",
-            "type": "integer"
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quota Monthly"
           },
           "tenant_id": {
             "minLength": 1,
@@ -11581,7 +11588,14 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": {
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "title": "Response Set Quota Config",
                   "type": "object"
