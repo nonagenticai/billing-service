@@ -125,6 +125,8 @@ class TestExtractServiceKey:
         ``/ocr/`` belong to the conveyor app yet meter as ``vlm`` and ``ocr``.
         """
         assert extract_service_key("/vlm/v1/chat/completions") == "vlm"
+        assert extract_service_key("/embedding/v1/embeddings") == "embedding"
+        assert extract_service_key("/embedding/v1/rerank") == "embedding"
         assert extract_service_key("/ocr/v1/ocr") == "ocr"
         assert extract_service_key("/tts/api/tts/synthesize") == "tts"
         assert extract_service_key("/asr/api/asr/transcribe") == "asr"
