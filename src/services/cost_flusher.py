@@ -15,6 +15,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import observability.metrics as observability_metrics
+from budget_scope import BudgetScope
 from health_probes import (
     HEALTH_PROBE_EXCLUSION_REASON,
     match_health_probe,
@@ -572,7 +573,7 @@ async def flush_costs(
     # License-less (system/S2S) spend keys on NULL_LICENSE_ID — the same
     # sentinel the token_usage rollup below uses — and therefore debits only
     # the tenant-level pool.
-    license_io: dict[tuple[str, uuid.UUID], tuple[int, int]] = {}
+    license_io: dict[tuple[str, uuid.UUID, BudgetScope], tuple[int, int]] = {}
     # ⛔ THE PARALLEL MAP TO license_io, AND IT HAS TO BE A MAP. Per
     # (tenant, license) — the SAME key as license_io — the reservation handles
     # this group settles, each with its own token total:
@@ -585,7 +586,7 @@ async def flush_costs(
     # pool and drained OTHER callers' live reservations — 151.6 harmful
     # over-releases/hour, measured (billing-service #178). Keys are `str` because
     # they travel to Redis.
-    license_handles: dict[tuple[str, uuid.UUID], dict[str, int]] = {}
+    license_handles: dict[tuple[str, uuid.UUID, BudgetScope], dict[str, int]] = {}
     # ⛔ ENFORCEMENT STAYS ON THE SOURCE TENANT. id(row) -> (source tenant_id,
     # source tenant_name) for every row an attribution rule re-tenanted (alembic
     # 0041, services.attribution_rules). The STORED row bills the bill tenant,
@@ -1155,6 +1156,8 @@ async def flush_costs(
             # uses the in-memory map accumulated below, because the release runs
             # post-commit over a whole batch.
             "reservation_id": reservation_id,
+            # validate_cost_event already quarantined an unknown value.
+            "budget_scope": c.get("budget_scope") or None,
             # Producer event time, or NULL when nothing usable was asserted
             # (alembic 0028). NULL is the honest answer and the rollup resolves it
             # to `created_at`; see the parse site above and the column comment in
@@ -1717,10 +1720,17 @@ async def flush_costs(
                 wkey = (tid, lic_str, "weekly", week_start)
                 wprev = token_counts.get(wkey, (0, 0))
                 token_counts[wkey] = (wprev[0] + in_t, wprev[1] + out_t)
-                if row["llm_setup"] is not None and money_units.get(tid) == "money":
+                scope = BudgetScope(row["budget_scope"] or BudgetScope.shared)
+                # A paid-only call never reaches the tenant's money budget either:
+                # that is this tenant's shared allowance.
+                if (
+                    row["llm_setup"] is not None
+                    and money_units.get(tid) == "money"
+                    and scope is BudgetScope.shared
+                ):
                     money_rows.append((row, tid, _ts))
                     continue
-                dkey = (tid, row["license_id"] or NULL_LICENSE_ID)
+                dkey = (tid, row["license_id"] or NULL_LICENSE_ID, scope)
                 lio = license_io.get(dkey, (0, 0))
                 license_io[dkey] = (lio[0] + in_t, lio[1] + out_t)
                 # Handles accumulate on the SAME dkey and in the SAME loop as
@@ -1960,17 +1970,19 @@ async def flush_costs(
             # shared pool; they run sequentially inside this one transaction and
             # debit_budget flushes each step, so the second group reads the
             # first group's consumption — the pool cannot be double-spent.
-            license_debits: dict[tuple[str, uuid.UUID], list[BudgetDebit]] = {}
-            # Stage debits in a canonical (sorted) (tenant, license) order so
+            license_debits: dict[tuple[str, uuid.UUID, BudgetScope], list[BudgetDebit]] = {}
+            # Stage debits in a canonical (sorted) (tenant, scope, license) order so
             # concurrent flushers on different replicas acquire the TokenBudget
             # FOR UPDATE locks in the SAME order — no cross-tenant deadlock cycle.
-            for (tenant_id, lic_id), (inp, outp) in sorted(
-                license_io.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))
+            # Scope comes before license: every paid-only row is locked before the
+            # tenant's shared pool, which each shared group takes.
+            for (tenant_id, lic_id, scope), (inp, outp) in sorted(
+                license_io.items(), key=lambda kv: (kv[0][0], kv[0][2], str(kv[0][1]))
             ):
                 total = inp + outp
                 if total <= 0:
                     continue
-                license_debits[(tenant_id, lic_id)] = await debit_budget(
+                license_debits[(tenant_id, lic_id, scope)] = await debit_budget(
                     session,
                     None,
                     tenant_id,
@@ -1978,6 +1990,7 @@ async def flush_costs(
                     in_tokens=inp,
                     out_tokens=outp,
                     license_id=lic_id,
+                    scope=scope,
                     commit=False,
                 )
 
@@ -2032,15 +2045,21 @@ async def flush_costs(
             # logs and release the reservations it settled. Done after the
             # single owning commit so a rolled-back flush never emits a phantom
             # "ok" or releases headroom it did not consume.
-            for (tenant_id, lic_id), debits in license_debits.items():
+            for (tenant_id, lic_id, scope), debits in license_debits.items():
+                debits_total = (
+                    observability_metrics.paid_only_budget_debits_total
+                    if scope is BudgetScope.paid_only
+                    else observability_metrics.budget_debits_total
+                )
                 if not debits:
-                    observability_metrics.budget_debits_total.labels(outcome="no_budget").inc()
+                    debits_total.labels(outcome="no_budget").inc()
                     logger.debug(
                         "budget_debit_skipped",
                         tenant_id=tenant_id,
                         license_id=str(lic_id),
+                        scope=scope.value,
                         reason="no_active_budgets",
-                        tokens=sum(license_io[(tenant_id, lic_id)]),
+                        tokens=sum(license_io[(tenant_id, lic_id, scope)]),
                     )
                 else:
                     # Each cascaded debit row counts as one outcome. The overflow
@@ -2053,11 +2072,9 @@ async def flush_costs(
                     # "ok", against a live budget standing at 294% of its limit.
                     ok_steps, oversold_steps = split_debit_outcomes(debits)
                     if oversold_steps:
-                        observability_metrics.budget_debits_total.labels(outcome="oversold").inc(
-                            oversold_steps
-                        )
+                        debits_total.labels(outcome="oversold").inc(oversold_steps)
                     if ok_steps:
-                        observability_metrics.budget_debits_total.labels(outcome="ok").inc(ok_steps)
+                        debits_total.labels(outcome="ok").inc(ok_steps)
                     if redis_conn is not None:
                         # `handles` is this group's {reservation_id: tokens} map —
                         # see its accumulation site for why it is a map. THIS call
@@ -2072,7 +2089,9 @@ async def flush_costs(
                             redis_conn,
                             tenant_id,
                             debits,
-                            handles=license_handles.get((tenant_id, lic_id)) or {},
+                            handles=license_handles.get((tenant_id, lic_id, scope)) or {},
+                            scope=scope,
+                            license_id=lic_id,
                         )
 
             # Release the EUR holds these events settled — by handle, so only

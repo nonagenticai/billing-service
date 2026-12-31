@@ -12,11 +12,13 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import observability.metrics as observability_metrics
+from budget_scope import BudgetScope
 from models.db import (
     NULL_LICENSE_ID,
     NULL_PROJECT_ID,
     AppCostRate,
     CostDaily,
+    CostEvent,
     MeteringDaily,
     MeteringMonthlyUsage,
     ProviderCost,
@@ -545,6 +547,40 @@ async def fetch_licenses(
     return resp.json()
 
 
+async def _paid_only_tokens(
+    session: AsyncSession, tenant_id: str, *, start: date, end: date
+) -> dict[str, int]:
+    """Tokens each licence spent from its paid-only budget between two dates (UTC).
+
+    The event ledger is read only for licences that hold a paid-only budget, so a tenant
+    without one costs a single small lookup.
+    """
+    licences = (
+        await session.scalars(
+            select(TokenBudget.license_id)
+            .where(
+                TokenBudget.tenant_id == tenant_id,
+                TokenBudget.scope == BudgetScope.paid_only,
+            )
+            .distinct()
+        )
+    ).all()
+    if not licences:
+        return {}
+    rows = await session.execute(
+        select(CostEvent.license_id, func.sum(CostEvent.input_tokens + CostEvent.output_tokens))
+        .where(
+            CostEvent.license_id.in_(licences),
+            CostEvent.budget_scope == BudgetScope.paid_only,
+            CostEvent.excluded_from_billing.is_(False),
+            CostEvent.created_at >= datetime(start.year, start.month, start.day, tzinfo=UTC),
+            CostEvent.created_at < datetime(end.year, end.month, end.day, tzinfo=UTC),
+        )
+        .group_by(CostEvent.license_id)
+    )
+    return {str(license_id): int(tokens or 0) for license_id, tokens in rows}
+
+
 async def _resolve_seat_count(
     tenant_id: str,
     settings: Settings,
@@ -814,12 +850,15 @@ async def generate_billing(
         TokenBudget.tenant_id == tenant_id,
         TokenBudget.active.is_(True),
         TokenBudget.period == "monthly",
+        TokenBudget.scope == BudgetScope.shared,
     )
     budget_result = await session.execute(budget_stmt)
     budgets = {
         str(b.license_id) if b.license_id != NULL_LICENSE_ID else "tenant": b
         for b in budget_result.scalars().all()
     }
+
+    paid_only_tokens = await _paid_only_tokens(session, tenant_id, start=month_start, end=month_end)
 
     # Fetch licenses from licenses service.
     #
@@ -1513,6 +1552,9 @@ async def generate_billing(
         outp = token_info.output_tokens if token_info else 0
         total_inp += inp
         total_outp += outp
+        # token_usage counts every token; the budget shown is the shared one, which
+        # paid-only calls do not spend.
+        shared_used = max(0, inp + outp - paid_only_tokens.get(lic_id, 0))
 
         license_entries.append(
             {
@@ -1571,7 +1613,7 @@ async def generate_billing(
                     "input_tokens": inp,
                     "output_tokens": outp,
                     "budget_tokens": budget_info.budget_tokens if budget_info else None,
-                    "budget_remaining": max(0, budget_info.budget_tokens - (inp + outp))
+                    "budget_remaining": max(0, budget_info.budget_tokens - shared_used)
                     if budget_info
                     else None,
                     # None means "no budget of record" (no active row). A 0 cap
@@ -1586,7 +1628,7 @@ async def generate_billing(
                         if budget_info is None
                         else 100.0
                         if budget_info.budget_tokens == 0
-                        else round((inp + outp) / budget_info.budget_tokens * 100, 1)
+                        else round(shared_used / budget_info.budget_tokens * 100, 1)
                     ),
                 },
             }

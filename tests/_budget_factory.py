@@ -36,12 +36,41 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from budget_scope import BudgetScope
 from models.db import NULL_LICENSE_ID, TokenBudget
 from services.budget_period import period_anchor
 
 # Sentinel: "derive the anchor from ``now``". Distinct from an explicit None,
 # which means "leave it NULL and exercise the starts_at fallback".
 _DERIVE: Any = object()
+
+
+def insert_budget_before_scope(
+    session: Session, *, tenant_id: str, tenant_name: str, budget_tokens: int
+) -> None:
+    """Insert a shared budget into a schema older than alembic 0066.
+
+    Explicit SQL, not the ORM model: the head model writes ``scope``, which a database
+    held at an earlier revision does not have.
+    """
+    session.execute(
+        text(
+            "INSERT INTO token_budgets (id, tenant_id, tenant_name, license_id, budget_tokens, "
+            "period, includes_input, includes_output, active, priority, starts_at, "
+            "consumed_tokens, source, created_at, updated_at) VALUES (:id, CAST(:t AS uuid), :n, "
+            ":l, :b, 'monthly', true, true, true, 100, now(), 0, 'manual', now(), now())"
+        ),
+        {
+            "id": uuid.uuid4(),
+            "t": tenant_id,
+            "n": tenant_name,
+            "l": NULL_LICENSE_ID,
+            "b": budget_tokens,
+        },
+    )
 
 
 def make_budget(
@@ -57,6 +86,7 @@ def make_budget(
     starts_at: datetime | None = None,
     consumed_period_start: date | None = _DERIVE,
     now: datetime | None = None,
+    scope: BudgetScope = BudgetScope.shared,
 ) -> TokenBudget:
     """Build an active TokenBudget whose consumption belongs to ``now``'s period.
 
@@ -80,4 +110,5 @@ def make_budget(
         expires_at=expires_at,
         consumed_period_start=consumed_period_start,
         source=source,
+        scope=scope,
     )

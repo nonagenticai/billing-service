@@ -61,6 +61,7 @@ traffic. Only genuinely unattributable spend is quarantined.
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from budget_scope import BudgetScope
 from tenancy import NIL_TENANT_ID, canonical_tenant_id
 
 # Token/latency fields that must be a non-negative integer when present.
@@ -88,6 +89,7 @@ COST_DEAD_LETTER_REASONS: tuple[str, ...] = (
     *(f"invalid_{_f}" for _f in _NON_NEGATIVE_INT_FIELDS),
     "negative_cost_usd",
     "invalid_cost_usd",
+    "invalid_budget_scope",
 )
 
 
@@ -131,5 +133,11 @@ def validate_cost_event(fields: dict[str, Any]) -> str | None:
                 return "negative_cost_usd"
         except (InvalidOperation, TypeError, ValueError):  # fmt: skip
             return "invalid_cost_usd"
+
+    # Settling an unknown scope as shared would charge the wrong allowance in
+    # silence. The event is quarantined and can be replayed once it is fixed.
+    raw_scope = fields.get("budget_scope")
+    if raw_scope not in (None, "") and str(raw_scope) not in {s.value for s in BudgetScope}:
+        return "invalid_budget_scope"
 
     return None

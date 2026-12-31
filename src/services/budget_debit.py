@@ -27,6 +27,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from budget_scope import BudgetScope, require_paid_only_licence, reservation_pool_id
 from models.db import NULL_LICENSE_ID, TokenBudget
 from services.budget_period import is_stale_period, period_anchor
 
@@ -70,6 +71,7 @@ async def _select_active_budgets(
     *,
     lock: bool,
     license_id: uuid.UUID | None = None,
+    scope: BudgetScope = BudgetScope.shared,
 ) -> list[TokenBudget]:
     """Return active, currently-windowed budgets in cascade-drain order.
 
@@ -98,6 +100,13 @@ async def _select_active_budgets(
     customer invoice line"); debiting a customer's license budget with that same
     spend contradicted it. Now both paths agree on what "license cost" means.
 
+    ``scope`` — WHICH ALLOWANCE (see :mod:`budget_scope`). ``shared``, the default,
+    never returns a paid-only row, so every caller above is unchanged by their
+    existence. ``paid_only`` returns that licence's own paid-only rows and nothing
+    else: no tenant pool, no other licence. With ``license_id=None`` it lists every
+    paid-only row of the tenant, for READS only — :func:`debit_budget` and
+    ``reserve_budget`` refuse to spend without naming the licence.
+
     Note the column is NOT NULL (application code substitutes
     ``NULL_LICENSE_ID`` for None), so an ``IN`` predicate is total — there is no
     SQL NULL to leak past it.
@@ -106,6 +115,7 @@ async def _select_active_budgets(
         select(TokenBudget)
         .where(
             TokenBudget.tenant_id == tenant_id,
+            TokenBudget.scope == scope,
             TokenBudget.active.is_(True),
             TokenBudget.starts_at <= ts,
             (TokenBudget.expires_at.is_(None)) | (TokenBudget.expires_at > ts),
@@ -116,7 +126,10 @@ async def _select_active_budgets(
             TokenBudget.starts_at.asc(),
         )
     )
-    if license_id is not None:
+    if scope is BudgetScope.paid_only:
+        if license_id is not None:
+            stmt = stmt.where(TokenBudget.license_id == license_id)
+    elif license_id is not None:
         # {license_id, NULL_LICENSE_ID} — a set literal collapses to the single
         # tenant-level sentinel when license_id IS NULL_LICENSE_ID, which is
         # exactly the license-less scope.
@@ -151,6 +164,8 @@ async def release_budget_reservations(
     debits: list[BudgetDebit],
     *,
     handles: dict[str, int] | None = None,
+    scope: BudgetScope = BudgetScope.shared,
+    license_id: uuid.UUID | None = None,
 ) -> None:
     """Settle the pre-flight reservations a committed cascade debit consumed.
 
@@ -172,6 +187,9 @@ async def release_budget_reservations(
     standalone ``commit=True`` path in :func:`debit_budget` never has one — and
     it makes ``release_reservation`` fall back to its anonymous per-tenant
     release.
+
+    ``scope``/``license_id`` name the pool the hold was taken from. A paid-only
+    settlement drains that licence's paid-only pool and never the tenant's.
     """
     if redis_conn is None or not debits:
         return
@@ -196,7 +214,8 @@ async def release_budget_reservations(
     #
     # ``tokens`` keeps its existing meaning and position (the batch total) so the
     # handle-less path is bit-for-bit unchanged; ``handles`` is additive.
-    await release_reservation(redis_conn, tenant_id, redis_total_debited, handles=handles)
+    pool_id = reservation_pool_id(tenant_id, scope, license_id)
+    await release_reservation(redis_conn, pool_id, redis_total_debited, handles=handles)
 
 
 async def debit_budget(
@@ -209,6 +228,7 @@ async def debit_budget(
     in_tokens: int | None = None,
     out_tokens: int | None = None,
     license_id: uuid.UUID | None = None,
+    scope: BudgetScope = BudgetScope.shared,
     commit: bool = True,
 ) -> list[BudgetDebit]:
     """Cascade-debit `tokens_used` across the tenant's active budgets.
@@ -225,6 +245,9 @@ async def debit_budget(
     genuinely license-less system/S2S spend (tenant-level pool only). ``None``
     means "unscoped" and is kept only for standalone/administrative callers that
     really do mean the whole pool.
+
+    ``scope='paid_only'`` drains ONLY that licence's paid-only rows. With none, the
+    result is empty and nothing is debited anywhere — never the shared allowance.
 
     Algorithm:
       1. SELECT FOR UPDATE on cascade-ordered active budgets.
@@ -249,15 +272,22 @@ async def debit_budget(
     """
     if ts is None:
         ts = datetime.now(UTC)
+    if scope is BudgetScope.paid_only and license_id != NULL_LICENSE_ID:
+        # NULL_LICENSE_ID is allowed through: licence-less spend matches no paid-only
+        # row, and raising here would block the whole flush batch.
+        require_paid_only_licence(license_id)
     if tokens_used <= 0:
         return []
 
-    budgets = await _select_active_budgets(session, tenant_id, ts, lock=True, license_id=license_id)
+    budgets = await _select_active_budgets(
+        session, tenant_id, ts, lock=True, license_id=license_id, scope=scope
+    )
     if not budgets:
         logger.info(
             "budget_debit_skipped",
             tenant_id=tenant_id,
             license_id=str(license_id) if license_id else None,
+            scope=scope.value,
             reason="no_active_budgets",
             tokens_requested=tokens_used,
         )
@@ -405,7 +435,9 @@ async def debit_budget(
     if commit:
         # Standalone caller: own the transaction, then settle reservations.
         await session.commit()
-        await release_budget_reservations(redis_conn, tenant_id, debits)
+        await release_budget_reservations(
+            redis_conn, tenant_id, debits, scope=scope, license_id=license_id
+        )
     else:
         # Caller owns the transaction. Flush so the FOR UPDATE + consumed_tokens
         # writes join the caller's unit of work; the caller commits and then

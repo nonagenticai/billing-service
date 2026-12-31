@@ -110,6 +110,7 @@ class BudgetRow:
     consumed_tokens: int
     created_at: datetime
     active: bool = True
+    scope: str = "shared"
 
 
 @dataclass(frozen=True)
@@ -232,13 +233,13 @@ def fetch_active_budgets(database_url: str) -> list[BudgetRow]:
         cur.execute(
             """
             SELECT id, tenant_id, license_id, period, source,
-                   consumed_tokens, created_at
+                   consumed_tokens, created_at, scope
               FROM token_budgets
              WHERE active = TRUE
             """
         )
         for r in cur.fetchall():
-            rid, tenant_id, license_id, period, source, consumed, created_at = r
+            rid, tenant_id, license_id, period, source, consumed, created_at, scope = r
             rows.append(
                 BudgetRow(
                     id=str(rid),
@@ -254,6 +255,7 @@ def fetch_active_budgets(database_url: str) -> list[BudgetRow]:
                     consumed_tokens=int(consumed or 0),
                     created_at=created_at,
                     active=True,
+                    scope=scope,
                 )
             )
     return rows
@@ -264,11 +266,15 @@ def fetch_active_budgets(database_url: str) -> list[BudgetRow]:
 # ---------------------------------------------------------------------------
 
 
-def group_rows(rows: list[BudgetRow]) -> dict[tuple[str, str, str], list[BudgetRow]]:
-    """Group active rows by (tenant_id, license_id, period)."""
-    groups: dict[tuple[str, str, str], list[BudgetRow]] = {}
+def group_rows(rows: list[BudgetRow]) -> dict[tuple[str, str, str, str], list[BudgetRow]]:
+    """Group active rows by (tenant_id, license_id, period, scope).
+
+    ``scope`` is in the key because a paid-only budget beside the shared one is not a
+    duplicate of it.
+    """
+    groups: dict[tuple[str, str, str, str], list[BudgetRow]] = {}
     for r in rows:
-        key = (r.tenant_id, r.license_id, r.period)
+        key = (r.tenant_id, r.license_id, r.period, r.scope)
         groups.setdefault(key, []).append(r)
     return groups
 
@@ -346,10 +352,10 @@ def main() -> int:
     # Resolve and (optionally) delete.
     with httpx.Client(timeout=15.0, headers=headers) as client:
         for key, rows in sorted(multi_groups.items()):
-            tenant_id, license_id, period = key
+            tenant_id, license_id, period, scope = key
             res = resolve_group(rows)
 
-            label = f"tenant={tenant_id} license={license_id} period={period}"
+            label = f"tenant={tenant_id} license={license_id} period={period} scope={scope}"
             if res.unresolved_reason is not None:
                 unresolved += 1
                 print(f"UNRESOLVED: {label} — {res.unresolved_reason}")

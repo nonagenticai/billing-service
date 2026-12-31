@@ -52,13 +52,13 @@ from models.db.budgets import (
     MoneyBudget,
     MoneyBudgetAdjustment,
     TenantWebhook,
-    TokenBudget,
     TokenUsage,
 )
 from models.db.config import AttributionRule, MarkupRule, TenantAccessCharge, TenantConfig
 from models.db.events import CostEvent, MeteringEvent
 from models.db.quota import RequestQuotaConfig
 from models.db.rollups import CostActorDaily, CostDaily, MeteringDaily, MeteringHourly
+from tests._budget_factory import insert_budget_before_scope
 from tests.conftest import throwaway_db_name
 
 
@@ -218,7 +218,7 @@ def _cost_event(tenant: str, *, attributed_from: str) -> sa.Insert:
 def _seed_tenant(s: Session, tenant: str, *, full: bool) -> None:
     """One row per moved table for ``tenant``. ``full`` adds the OLD-only shapes."""
     user = uuid.UUID(OLD)  # the SAME uuid, in its user sense, on every tenant's rows
-    s.add(TokenBudget(tenant_id=tenant, tenant_name=tenant, budget_tokens=1000))
+    insert_budget_before_scope(s, tenant_id=tenant, tenant_name=tenant, budget_tokens=1000)
     s.add(RequestQuotaConfig(license_id=uuid.uuid4(), tenant_id=tenant, quota_monthly=10))
     s.add(
         AttributionRule(
@@ -289,7 +289,9 @@ def _seed_tenant(s: Session, tenant: str, *, full: bool) -> None:
     if not full:
         return
     # Real-name twins: the name must survive on the moved row.
-    s.add(TokenBudget(tenant_id=tenant, tenant_name="portal-render-e2e", budget_tokens=2000))
+    insert_budget_before_scope(
+        s, tenant_id=tenant, tenant_name="portal-render-e2e", budget_tokens=2000
+    )
     s.add(
         TokenUsage(
             tenant_id=tenant,

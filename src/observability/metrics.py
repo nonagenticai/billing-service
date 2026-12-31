@@ -1135,6 +1135,17 @@ for _reason in BUDGET_RESERVE_REFUSAL_REASONS:
     budget_reserve_refused_total.labels(reason=_reason)
 
 
+# Counted apart from the shared series above, which keeps its meaning for the panels
+# and alerts that already read it. Same reason domain, born at zero for the same reason.
+paid_only_budget_reserve_refused_total = Counter(
+    "billing_paid_only_budget_reserve_refused_total",
+    "Reservations refused by POST /api/budget/reserve with scope='paid_only', by reason.",
+    ["reason"],
+)
+for _reason in BUDGET_RESERVE_REFUSAL_REASONS:
+    paid_only_budget_reserve_refused_total.labels(reason=_reason)
+
+
 #: Label domain for billing_money_reserve_refused_total -- the §3.1 closed set
 #: plus "other" (the clamp target), birthed below so every series exists at 0.
 MONEY_RESERVE_REFUSAL_REASONS: tuple[str, ...] = (
@@ -2058,6 +2069,16 @@ budget_debits_total = Counter(
     "TokenBudget rows debited per cost event flush.",
     ["outcome"],  # ok | oversold | no_budget
 )
+
+# Paid-only settlements, apart from the shared series above. ``no_budget`` here is spend
+# on a paid model that no allowance covered: it is stored and billed, but debited nowhere.
+paid_only_budget_debits_total = Counter(
+    "billing_paid_only_budget_debits_total",
+    "Paid-only TokenBudget rows debited per cost event flush.",
+    ["outcome"],
+)
+for _outcome in ("ok", "oversold", "no_budget"):
+    paid_only_budget_debits_total.labels(outcome=_outcome)
 
 # Reservation settlements that released MORE than the tenant's whole in-flight
 # pool held. The pool is one anonymous per-tenant integer, so the excess is

@@ -954,6 +954,7 @@ async def test_run_audit_sets_each_gauge_from_its_own_number(monkeypatch) -> Non
                 consumed_tokens=264_243_479,
                 period="monthly",
                 consumed_period_start=anchor,
+                scope="shared",
             ),
             SimpleNamespace(
                 id=uuid.uuid4(),
@@ -963,6 +964,7 @@ async def test_run_audit_sets_each_gauge_from_its_own_number(monkeypatch) -> Non
                 consumed_tokens=1,
                 period="monthly",
                 consumed_period_start=anchor,
+                scope="shared",
             ),
         ],
     )
@@ -1306,6 +1308,7 @@ async def test_a_null_anchor_budget_is_not_reported_stale(monkeypatch) -> None:
                 period="monthly",
                 consumed_period_start=None,
                 starts_at=now,
+                scope="shared",
             ),
             # Anchor ahead of the current period -> `<` reads through, `!=` did not.
             SimpleNamespace(
@@ -1319,6 +1322,7 @@ async def test_a_null_anchor_budget_is_not_reported_stale(monkeypatch) -> None:
                     day=1
                 ),
                 starts_at=now,
+                scope="shared",
             ),
         ],
     )
@@ -1360,6 +1364,7 @@ async def test_the_licence_gauges_are_published_and_differ_from_the_tenant_gauge
             consumed_tokens=consumed,
             period="monthly",
             consumed_period_start=anchor,
+            scope="shared",
         )
 
     session = _StubSession(

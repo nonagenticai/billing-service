@@ -95,6 +95,7 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from budget_scope import BudgetScope
 from models.db import NULL_LICENSE_ID
 
 # ⚠️ FROM THE PRIVATE MODULE, not `models.db`, and not a copy of the literal.
@@ -315,6 +316,9 @@ class BudgetUtilisation:
     #: enforce at different grains. Defaults to the pool sentinel for the same
     #: reason the column does: a row that names no licence IS the shared pool.
     license_id: uuid.UUID = NULL_LICENSE_ID
+    #: ``TokenBudget.scope``. A paid-only row is outside the shared pool, so it joins
+    #: neither the tenant arm nor its licence's shared scope.
+    scope: BudgetScope = BudgetScope.shared
 
 
 @dataclass
@@ -744,6 +748,9 @@ def summarise_budget_utilisation(
       * ``max_ratio``  -> the cascade's shape, per ROW. See above.
 
     Three arms, three questions, none substitutable for another.
+
+    A ``paid_only`` row is its own debit scope: it counts per row and as a scope of the
+    licence arm, without the tenant pool, and never in the tenant aggregate.
     """
     summary = UtilisationSummary()
     by_tenant: dict[str, list[int]] = {}
@@ -752,6 +759,7 @@ def summarise_budget_utilisation(
     # summed once per tenant and folded into each licence scope below.
     pool_by_tenant: dict[str, list[int]] = {}
     by_licence: dict[tuple[str, str], list[int]] = {}
+    paid_only: dict[tuple[str, str], list[int]] = {}
     for b in budgets:
         summary.considered += 1
         consumed = 0 if b.stale else max(0, int(b.consumed_tokens or 0))
@@ -761,13 +769,16 @@ def summarise_budget_utilisation(
         # Aggregate arm: accumulate at the grain reserve_budget enforces. A
         # stale row contributes its CAP but no consumption -- dropping the cap
         # too would shrink the denominator and inflate the tenant ratio.
-        totals = by_tenant.setdefault(tenant, [0, 0])
-        totals[0] += cap
-        totals[1] += consumed
+        if b.scope is BudgetScope.shared:
+            totals = by_tenant.setdefault(tenant, [0, 0])
+            totals[0] += cap
+            totals[1] += consumed
 
         # Debit arm: same stale rule, same reason.
         licence = _licence_key(b.license_id)
-        if licence == _TENANT_POOL_LICENCE:
+        if b.scope is BudgetScope.paid_only:
+            scope_totals = paid_only.setdefault((tenant, licence), [0, 0])
+        elif licence == _TENANT_POOL_LICENCE:
             scope_totals = pool_by_tenant.setdefault(tenant, [0, 0])
         else:
             scope_totals = by_licence.setdefault((tenant, licence), [0, 0])
@@ -799,6 +810,7 @@ def summarise_budget_utilisation(
     for (tenant, _licence), own in by_licence.items():
         pool_cap, pool_consumed = pool_by_tenant.get(tenant, [0, 0])
         scopes.append([own[0] + pool_cap, own[1] + pool_consumed])
+    scopes.extend(paid_only.values())
     (
         summary.licences_considered,
         summary.licences_over_limit,
@@ -985,7 +997,7 @@ _UNREGISTERED_TENANT_SQL = text(
 _BUDGETS_SQL = text(
     """
     SELECT id, tenant_id, license_id, budget_tokens, consumed_tokens, period,
-           consumed_period_start, starts_at
+           consumed_period_start, starts_at, scope
     FROM token_budgets
     WHERE active
     """
@@ -1458,6 +1470,7 @@ async def _load(
                 # expose. tests/test_attribution_audit.py drives the real _load
                 # path and asserts the two arms DIFFER for that reason.
                 license_id=r.license_id,
+                scope=BudgetScope(r.scope),
             )
         )
     return (

@@ -162,7 +162,16 @@ def _drop_migration_artifacts_sync() -> None:
 # COALESCE index dance: that table is not in this migration's blast radius.
 LEGACY_VARCHAR_TABLES = ("token_budgets",)
 
-_TO_VARCHAR = tuple(
+# The index that replaced ``INDEX_NAME`` (alembic 0066) comes with ``create_all``. It
+# does not exist at 0010, and would refuse the duplicates this file seeds.
+_SCOPE_INDEX = "uq_token_budgets_license_sync_scope_active"
+_CREATE_SCOPE_INDEX = (
+    f"CREATE UNIQUE INDEX {_SCOPE_INDEX} ON token_budgets (license_id, period, scope) "
+    "WHERE source = 'license_sync' AND active "
+    "AND license_id <> '00000000-0000-0000-0000-000000000000'::uuid"
+)
+
+_TO_VARCHAR = (f"DROP INDEX {_SCOPE_INDEX}",) + tuple(
     f'ALTER TABLE "{t}" ALTER COLUMN tenant_id TYPE VARCHAR(255) USING tenant_id::text'
     for t in LEGACY_VARCHAR_TABLES
 )
@@ -178,7 +187,7 @@ _TO_UUID = tuple(
         f'TRUNCATE "{t}" RESTART IDENTITY CASCADE',
         f'ALTER TABLE "{t}" ALTER COLUMN tenant_id TYPE uuid USING tenant_id::uuid',
     )
-)
+) + (_CREATE_SCOPE_INDEX,)
 
 
 async def _set_legacy_varchar(engine) -> None:
@@ -871,11 +880,11 @@ class TestWritePathUnderTheIndex:
         real = crud._select_active_license_sync_budget
         calls = {"n": 0}
 
-        async def _miss_once(session, license_id, period):
+        async def _miss_once(*args):
             calls["n"] += 1
             if calls["n"] == 1:
                 return None  # the racing writer had not committed yet
-            return await real(session, license_id, period)
+            return await real(*args)
 
         monkeypatch.setattr(crud, "_select_active_license_sync_budget", _miss_once)
 

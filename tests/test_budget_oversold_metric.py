@@ -135,7 +135,7 @@ async def test_the_io_split_cascade_marks_its_overflow_step(monkeypatch) -> None
     """100-token budget, 150 tokens spent: the 50-token overflow must be marked."""
     budget = _budget(limit=100)
 
-    async def _fake_select(session, tenant_id, ts, *, lock, license_id=None):
+    async def _fake_select(session, tenant_id, ts, *, lock, license_id=None, scope=None):
         return [budget]
 
     monkeypatch.setattr(bd, "_select_active_budgets", _fake_select)
@@ -157,7 +157,7 @@ async def test_the_legacy_cascade_marks_its_overflow_step(monkeypatch) -> None:
     """The no-io-split branch appends its own overflow step and must mark it too."""
     budget = _budget(limit=100)
 
-    async def _fake_select(session, tenant_id, ts, *, lock, license_id=None):
+    async def _fake_select(session, tenant_id, ts, *, lock, license_id=None, scope=None):
         return [budget]
 
     monkeypatch.setattr(bd, "_select_active_budgets", _fake_select)
@@ -174,7 +174,7 @@ async def test_a_cascade_that_fits_marks_nothing(monkeypatch) -> None:
     """The negative control. Spend inside the limit must produce zero oversold."""
     budget = _budget(limit=1000)
 
-    async def _fake_select(session, tenant_id, ts, *, lock, license_id=None):
+    async def _fake_select(session, tenant_id, ts, *, lock, license_id=None, scope=None):
         return [budget]
 
     monkeypatch.setattr(bd, "_select_active_budgets", _fake_select)

@@ -49,11 +49,12 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from models.db import NULL_LICENSE_ID, NULL_SUBJECT_ID
-from models.db.budgets import TokenBudget, TokenUsage
+from models.db.budgets import TokenUsage
 from models.db.config import MarkupRule
 from models.db.events import CostEvent, MeteringEvent
 from models.db.quota import RequestQuotaConfig
 from models.db.rollups import CostDaily
+from tests._budget_factory import insert_budget_before_scope
 from tests.conftest import throwaway_db_name
 
 
@@ -158,7 +159,7 @@ def _insert_audit(s: Session, tenant: str, action: str, resource_id: str | None)
 
 def _seed_tenant(s: Session, tenant: str, *, full: bool) -> None:
     user = uuid.UUID(USER)
-    s.add(TokenBudget(tenant_id=tenant, tenant_name="cdmsfirst", budget_tokens=1000))
+    insert_budget_before_scope(s, tenant_id=tenant, tenant_name="cdmsfirst", budget_tokens=1000)
     s.add(RequestQuotaConfig(license_id=uuid.uuid4(), tenant_id=tenant, quota_monthly=10))
     s.execute(
         sa.insert(_table(CostEvent)).values(

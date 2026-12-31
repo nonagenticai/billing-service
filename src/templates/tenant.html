@@ -95,12 +95,13 @@
   <h3>Token Budgets</h3>
   <table>
     <thead>
-      <tr><th>License</th><th>Period</th><th>Budget</th><th>Used</th><th>Remaining</th><th>Status</th></tr>
+      <tr><th>License</th><th>Scope</th><th>Period</th><th>Budget</th><th>Used</th><th>Remaining</th><th>Status</th></tr>
     </thead>
     <tbody>
       {% for b in budgets %}
       <tr>
         <td class="mono">{{ (b.license_id or 'tenant-wide')[:12] }}{% if b.license_id %}...{% endif %}</td>
+        <td>{{ b.scope }}</td>
         <td>{{ b.period }}</td>
         <td class="mono">{{ "{:,}".format(b.budget_tokens) }}</td>
         <td class="mono">{{ "{:,}".format(b.used_tokens) }}</td>

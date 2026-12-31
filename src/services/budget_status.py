@@ -24,6 +24,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from budget_scope import BudgetScope
 from models.db import NULL_LICENSE_ID, TokenBudget
 from services.budget_debit import _select_active_budgets
 from services.budget_period import effective_consumed
@@ -131,6 +132,7 @@ async def check_budget(budget: TokenBudget) -> dict:
         "starts_at": budget.starts_at,
         "expires_at": budget.expires_at,
         "source": budget.source,
+        "scope": budget.scope,
     }
 
 
@@ -144,6 +146,11 @@ async def check_budget_aggregate(
     Returns total remaining, count, next expiry, and per-budget detail in
     cascade-drain order so a UI can show "draining now: budget X (Y tokens
     left)".
+
+    ``total_remaining``, ``budget_count``, ``next_expiry`` and ``budgets`` describe the
+    SHARED allowance only. ``paid_only_budgets`` lists the paid-only rows apart, one
+    per licence, each with its own remaining: they belong to different licences and
+    can never be spent as a sum.
 
     Every per-budget entry is produced by :func:`check_budget`, not by a
     parallel dict literal. The duplicate literal that used to live here was
@@ -175,4 +182,10 @@ async def check_budget_aggregate(
         "budget_count": len(per_budget),
         "next_expiry": next_expiry,
         "budgets": per_budget,
+        "paid_only_budgets": [
+            await check_budget(b)
+            for b in await _select_active_budgets(
+                session, tenant_id, ts, lock=False, scope=BudgetScope.paid_only
+            )
+        ],
     }

@@ -886,7 +886,7 @@
         "type": "object"
       },
       "BudgetAggregateStatus": {
-        "description": "Tenant-level aggregate across all currently-active stacked budgets.",
+        "description": "Tenant-level aggregate across all currently-active stacked budgets.\n\nThe totals and ``budgets`` cover the shared allowance only. Paid-only budgets are\nlisted apart: each belongs to one licence, so summing them means nothing.",
         "properties": {
           "budget_count": {
             "title": "Budget Count",
@@ -911,6 +911,14 @@
               }
             ],
             "title": "Next Expiry"
+          },
+          "paid_only_budgets": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/TokenBudgetStatus"
+            },
+            "title": "Paid Only Budgets",
+            "type": "array"
           },
           "tenant_id": {
             "title": "Tenant Id",
@@ -955,8 +963,13 @@
                 "type": "null"
               }
             ],
-            "description": "Optional license scope. If unset, all active budgets for the tenant are pooled.",
+            "description": "Optional license scope. If unset, all active shared budgets for the tenant are pooled. Required when scope='paid_only'.",
             "title": "License Id"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/BudgetScope",
+            "default": "shared",
+            "description": "Which allowance to reserve from. 'paid_only' uses only the paid-only budget of `license_id` and never falls back to the shared one. An unknown value is a 422."
           },
           "ttl_seconds": {
             "default": 60,
@@ -1029,6 +1042,10 @@
             "title": "Reserved Tokens",
             "type": "integer"
           },
+          "scope": {
+            "$ref": "#/components/schemas/BudgetScope",
+            "default": "shared"
+          },
           "tenant_id": {
             "title": "Tenant Id",
             "type": "string"
@@ -1047,8 +1064,19 @@
         "type": "object"
       },
       "BudgetResetRequest": {
-        "description": "Body of ``POST /api/budget/reset/{tenant_id}`` \u2014 an operator reset.\n\n``reason`` is optional and is recorded on every audit row the reset writes.\nIt is the only human context the trail will ever carry for a write that\nhands a tenant back its whole allowance, so a caller that has one should\nsend it.",
+        "description": "Body of ``POST /api/budget/reset/{tenant_id}`` \u2014 an operator reset.\n\n``reason`` is optional and is recorded on every audit row the reset writes.\nIt is the only human context the trail will ever carry for a write that\nhands a tenant back its whole allowance, so a caller that has one should\nsend it.\n\nWithout ``scope`` only the shared budgets are reset. ``scope='paid_only'`` resets\none licence's paid-only budget and needs ``license_id``; ``license_id`` without it\nis refused rather than ignored.",
         "properties": {
+          "license_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "License Id"
+          },
           "reason": {
             "anyOf": [
               {
@@ -1059,6 +1087,10 @@
               }
             ],
             "title": "Reason"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/BudgetScope",
+            "default": "shared"
           }
         },
         "title": "BudgetResetRequest",
@@ -1095,6 +1127,14 @@
         ],
         "title": "BudgetResetResponse",
         "type": "object"
+      },
+      "BudgetScope": {
+        "enum": [
+          "shared",
+          "paid_only"
+        ],
+        "title": "BudgetScope",
+        "type": "string"
       },
       "CloseInvoiceRequest": {
         "description": "Freeze one tenant-month into a persisted statement.\n\n``period_end`` is EXCLUSIVE and both bounds are required rather than derived\nfrom a ``YYYY-MM`` string. The generator takes a month, so a period that is\nnot exactly one calendar month is refused by the service rather than quietly\nwidened to the containing month \u2014 a statement covering a different span than\nthe one asked for is worse than an error.\n\n``issue_immediately`` defaults to True. A draft is freely mutable by design,\nso a long-lived draft is not a statement; the automated closer wants the\nnumber allocated in the same transaction that froze the figures.",
@@ -7025,6 +7065,10 @@
             "title": "Priority",
             "type": "integer"
           },
+          "scope": {
+            "$ref": "#/components/schemas/BudgetScope",
+            "default": "shared"
+          },
           "source": {
             "default": "manual",
             "title": "Source",
@@ -7105,6 +7149,10 @@
             "default": 100,
             "title": "Priority",
             "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/BudgetScope",
+            "default": "shared"
           },
           "source": {
             "default": "manual",
@@ -7190,6 +7238,10 @@
           "remaining_tokens": {
             "title": "Remaining Tokens",
             "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/BudgetScope",
+            "default": "shared"
           },
           "source": {
             "default": "manual",
@@ -8660,7 +8712,7 @@
     },
     "/api/budget": {
       "post": {
-        "description": "Create or upsert a token budget.\n\nStacking semantics by source:\n  - source='license_sync': idempotent upsert keyed on\n    (tenant_id, license_id, period, source='license_sync'). Preserves\n    consumed_tokens. Audit-logs as `budget.update` on reconcile, else\n    `budget.create`. This is the dedup point that prevents the\n    license-issuance + sync-from-licenses double-budget bug.\n  - any other source ('manual', 'topup', etc.): always inserts a new\n    row \u2014 multiple stacked budgets are expected.",
+        "description": "Create or upsert a token budget.\n\nStacking semantics by source:\n  - source='license_sync': idempotent upsert keyed on\n    (license_id, period, scope, source='license_sync'). Preserves\n    consumed_tokens. Audit-logs as `budget.update` on reconcile, else\n    `budget.create`. This is the dedup point that prevents the\n    license-issuance + sync-from-licenses double-budget bug.\n  - any other source ('manual', 'topup', etc.): always inserts a new\n    row \u2014 multiple stacked budgets are expected.",
         "operationId": "create_budget",
         "requestBody": {
           "content": {
@@ -9270,7 +9322,7 @@
     },
     "/api/budget/reset/{tenant_id}": {
       "post": {
-        "description": "Zero the current-period consumption of every ACTIVE budget a tenant holds.\n\n\u26d4 INTERNAL BY CONSTRUCTION \u2014 ``require_internal`` (a verified Keycloak\nSERVICE-ACCOUNT token), never ``require_tenant``. A licence token is held\nby every member of a tenant, and ext_authz turns one into an ``X-Tenant-Id``\nheader, so ``require_tenant`` + tenant isolation would let a CUSTOMER zero\ntheir own consumption \u2014 free money. This route therefore reads no tenant\nheader at all and pairs with no isolation check: with ``require_internal``\nthere is nothing to isolate against, and a guard that can never fire is\nworse than none. Same gate as the two other budget writes in this file\n(``create_token_budget`` / ``topup_tenant_budget``).\n\nScope is the SAME set the status endpoint reports\n(``_select_active_budgets(..., lock=False)``, i.e. active AND inside its\ncurrent window \u2014 see ``check_budget_aggregate``): the operator resets what\nthey just looked at, and a row the gate cannot spend against (expired, or\nnot started yet) is not part of that view.\n\n404 ``no_active_budgets`` when there is nothing to reset \u2014 distinct from an\nempty 200, which would tell a caller who mistyped the tenant that their\nreset succeeded.",
+        "description": "Zero the current-period consumption of a tenant's ACTIVE shared budgets.\n\nA paid-only budget is reset only when the body names it (``scope='paid_only'``\nplus ``license_id``), and then nothing else is.\n\n\u26d4 INTERNAL BY CONSTRUCTION \u2014 ``require_internal`` (a verified Keycloak\nSERVICE-ACCOUNT token), never ``require_tenant``. A licence token is held\nby every member of a tenant, and ext_authz turns one into an ``X-Tenant-Id``\nheader, so ``require_tenant`` + tenant isolation would let a CUSTOMER zero\ntheir own consumption \u2014 free money. This route therefore reads no tenant\nheader at all and pairs with no isolation check: with ``require_internal``\nthere is nothing to isolate against, and a guard that can never fire is\nworse than none. Same gate as the two other budget writes in this file\n(``create_token_budget`` / ``topup_tenant_budget``).\n\nScope is the SAME set the status endpoint reports\n(``_select_active_budgets(..., lock=False)``, i.e. active AND inside its\ncurrent window \u2014 see ``check_budget_aggregate``): the operator resets what\nthey just looked at, and a row the gate cannot spend against (expired, or\nnot started yet) is not part of that view.\n\n404 ``no_active_budgets`` when there is nothing to reset \u2014 distinct from an\nempty 200, which would tell a caller who mistyped the tenant that their\nreset succeeded.",
         "operationId": "reset_tenant_budget",
         "parameters": [
           {

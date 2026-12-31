@@ -446,6 +446,7 @@ async def check_and_fire_overages(
                 "event": "budget.threshold_crossed",
                 "tenant_id": budget.tenant_id,
                 "budget_id": str(budget.id),
+                "scope": budget.scope,
                 "period_start": period_start.isoformat(),
                 "budget_tokens": budget.budget_tokens,
                 "consumed_tokens": consumed,

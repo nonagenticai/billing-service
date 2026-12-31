@@ -31,8 +31,8 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy.orm import Session
 
-from models.db.budgets import TokenBudget
 from models.db.config import TenantConfig
+from tests._budget_factory import insert_budget_before_scope
 from tests.conftest import throwaway_db_name
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -90,9 +90,13 @@ def _audit_snapshot(conn: sa.Connection) -> list[tuple]:
 def _seed(eng: sa.Engine) -> None:
     with Session(eng) as s, s.begin():
         # The two prod shapes: tenant_name holding the uuid AS TEXT, and a real name.
-        s.add(TokenBudget(tenant_id=OLD, tenant_name=OLD, budget_tokens=1000))
-        s.add(TokenBudget(tenant_id=OLD, tenant_name="book-fulfillment", budget_tokens=2000))
-        s.add(TokenBudget(tenant_id=BYSTANDER, tenant_name="fr-test-user", budget_tokens=3000))
+        insert_budget_before_scope(s, tenant_id=OLD, tenant_name=OLD, budget_tokens=1000)
+        insert_budget_before_scope(
+            s, tenant_id=OLD, tenant_name="book-fulfillment", budget_tokens=2000
+        )
+        insert_budget_before_scope(
+            s, tenant_id=BYSTANDER, tenant_name="fr-test-user", budget_tokens=3000
+        )
         # Explicit SQL, NOT the ORM model: this seeds a 0047-shaped table, and
         # the head model names columns added later (0049 app_key) that do not
         # exist yet at 0047.
@@ -178,7 +182,7 @@ async def test_0048_rekeys_live_rows_and_leaves_history() -> None:
         # including the token_budgets row seeded alongside it.
         with Session(eng) as s, s.begin():
             s.add(TenantConfig(tenant_id=OLD, tenant_name="late"))
-            s.add(TokenBudget(tenant_id=OLD, tenant_name=OLD, budget_tokens=1))
+            insert_budget_before_scope(s, tenant_id=OLD, tenant_name=OLD, budget_tokens=1)
         with pytest.raises(RuntimeError, match="tenant_config"), eng.begin() as conn:
             rekey(conn, old=OLD, new=NEW)
         with eng.connect() as conn:

@@ -22,6 +22,7 @@ import structlog
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from budget_scope import BudgetScope, reservation_pool_id
 from observability import metrics as observability_metrics
 from services.budget_debit import _select_active_budgets
 from services.budget_period import effective_consumed
@@ -957,6 +958,7 @@ async def reserve_budget(
     estimated_tokens: int,
     ttl_seconds: int,
     license_id: uuid.UUID | None = None,
+    scope: BudgetScope = BudgetScope.shared,
 ) -> dict[str, Any]:
     """Pre-flight token reservation. Atomic check + reserve via Redis Lua.
 
@@ -964,6 +966,11 @@ async def reserve_budget(
     ``budget_tokens`` across all active TokenBudget rows that match the
     optional ``license_id`` scope. Reservation succeeds when
     ``consumed_pool + reserved + estimated <= cap``; otherwise denied.
+
+    ``scope='paid_only'`` checks and holds against ONE licence's paid-only rows, in a
+    Redis pool of its own (:func:`budget_scope.reservation_pool_id`). It requires
+    ``license_id`` and never falls back to the shared allowance: no such row is
+    ``no_active_budget``, an exhausted one is ``over_budget``.
 
     Successful reservations get an ``EXPIRE`` so they auto-release. The
     actual cost is debited via the existing post-fact path
@@ -1036,14 +1043,16 @@ async def reserve_budget(
     # its own hand-rolled copy, and that asymmetry is precisely how one
     # license's spend came to drain another's budget. Behaviourally identical —
     # TokenBudget.license_id is NOT NULL, so the old `is None` arm was dead.
+    pool_id = reservation_pool_id(tenant_id, scope, license_id)
     now = datetime.now(UTC)
     budgets = await _select_active_budgets(
-        session, tenant_id, now, lock=False, license_id=license_id
+        session, tenant_id, now, lock=False, license_id=license_id, scope=scope
     )
     if not budgets:
         return {
             "allowed": False,
             "tenant_id": tenant_id,
+            "scope": scope,
             "reserved_tokens": 0,
             "remaining_tokens": 0,
             "cap_tokens": 0,
@@ -1073,6 +1082,7 @@ async def reserve_budget(
         return {
             "allowed": not over,
             "tenant_id": tenant_id,
+            "scope": scope,
             "reserved_tokens": 0 if over else estimated_tokens,
             "remaining_tokens": max(0, cap - consumed_db - (0 if over else estimated_tokens)),
             "cap_tokens": cap,
@@ -1086,7 +1096,7 @@ async def reserve_budget(
     # reservations from concurrent callers, atomically summed in the Lua). The
     # committed spend `consumed_db` is read fresh from the DB above every call,
     # so it is always current — no cached pool key to go stale.
-    reserve_key = reserved_key(tenant_id)
+    reserve_key = reserved_key(pool_id)
     # ONE read of the flag for the whole call: re-reading it between the eval and
     # the metrics could straddle a settings reload and mint a handle that the
     # counters then deny ever existed.
@@ -1132,9 +1142,9 @@ async def reserve_budget(
             raw = await cast("Any", redis_conn.eval)(
                 _RESERVE_HANDLE_LUA,
                 3,
-                _tagged_reserved_key(tenant_id),
-                reservation_index_key(tenant_id),
-                reservation_amounts_key(tenant_id),
+                _tagged_reserved_key(pool_id),
+                reservation_index_key(pool_id),
+                reservation_amounts_key(pool_id),
                 str(consumed_db),
                 str(estimated_tokens),
                 str(cap),
@@ -1163,6 +1173,7 @@ async def reserve_budget(
         return {
             "allowed": False,
             "tenant_id": tenant_id,
+            "scope": scope,
             "reserved_tokens": 0,
             "remaining_tokens": max(0, cap - consumed_db),
             "cap_tokens": cap,
@@ -1206,7 +1217,7 @@ async def reserve_budget(
         # pool for spend that was never admitted.
         recorded, expired = await _record_reservation_shadow(
             redis_conn,
-            tenant_id,
+            pool_id,
             handle=handle,
             tokens=estimated_tokens,
             # The SAME `now` the cap was derived from above
@@ -1254,6 +1265,7 @@ async def reserve_budget(
     return {
         "allowed": allowed,
         "tenant_id": tenant_id,
+        "scope": scope,
         "reserved_tokens": estimated_tokens if allowed else 0,
         "remaining_tokens": remaining,
         "cap_tokens": cap_returned,
