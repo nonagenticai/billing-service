@@ -14,6 +14,8 @@ from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fakeredis import FakeAsyncRedis as FakeRedis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import select
 
 import observability.metrics as om
@@ -21,11 +23,13 @@ from budget_scope import BudgetScope, reservation_pool_id
 from db import Base
 from models.db import NULL_LICENSE_ID, CostEvent, MeteringDaily, TokenBudget, TokenUsage
 from models.domain import BudgetPeriod
+from services import tenant_names
 from services.attribution_audit import BudgetUtilisation, summarise_budget_utilisation
 from services.budget import reserve_budget
 from services.budget_debit import debit_budget
 from services.budget_redis import _tagged_reserved_key, reserved_key
 from services.cost_flusher import flush_costs
+from services.tenant_names import TenantInfo
 from settings import get_settings
 from tests._aggregator_helpers import _make_cost
 from tests._budget_factory import make_budget
@@ -235,6 +239,42 @@ class TestReserve:
         assert await _held(fake_redis, both_protocols, tenant) == 500
 
 
+class TestTopup:
+    async def test_a_paid_topup_never_raises_the_shared_allowance(
+        self, app_client, db_session_factory, topup_enabled
+    ):
+        tenant, lic = T("po-topup"), uuid.uuid4()
+        await _seed(
+            db_session_factory,
+            make_budget(tenant=tenant, cap=1_000, license_id=lic),
+            make_budget(tenant=tenant, cap=100, license_id=lic, scope=PAID),
+        )
+
+        def topup(tokens, **body):
+            r = app_client.post(
+                f"/api/budget/topup/{tenant}",
+                json={
+                    "tenant_id": tenant,
+                    "license_id": str(lic),
+                    "budget_tokens": tokens,
+                    **body,
+                },
+            )
+            assert r.status_code == 201, r.text
+            return r.json()["data"]["scope"]
+
+        def allowances():
+            data = app_client.get(f"/api/budget/status/{tenant}").json()["data"]
+            paid = sum(b["remaining_tokens"] for b in data["paid_only_budgets"])
+            return data["total_remaining"], paid
+
+        assert allowances() == (1_000, 100)
+        assert topup(50, scope="paid_only") == "paid_only"
+        assert allowances() == (1_000, 150)
+        assert topup(7) == "shared"
+        assert allowances() == (1_007, 150)
+
+
 class TestReserveRoute:
     async def test_refusals_carry_scope_and_reason(self, app_client, db_session_factory):
         tenant, lic = T("po-route"), uuid.uuid4()
@@ -269,6 +309,65 @@ class TestReserveRoute:
         assert missing.status_code == 429
         assert missing.json()["error"]["details"]["reason"] == "no_active_budget"
         assert (shared_metric.get(), paid_metric.get()) == (before[0], before[1] + 1)
+
+    @pytest.mark.parametrize("redis", ["up", "absent", "broken"])
+    async def test_the_paid_refusal_body_shows_the_paid_numbers(
+        self, app_client, db_session_factory, monkeypatch, both_protocols, redis
+    ):
+        tenant, lic = T("po-body"), uuid.uuid4()
+        await _seed(
+            db_session_factory,
+            make_budget(tenant=tenant, cap=1_000, consumed=300),
+            make_budget(tenant=tenant, cap=2_000, consumed=1, license_id=lic),
+            make_budget(tenant=tenant, cap=100, consumed=60, license_id=lic, scope=PAID),
+        )
+        conn = None if redis == "absent" else FakeRedis(decode_responses=True)
+        if redis == "broken":
+            monkeypatch.setattr(conn, "eval", AsyncMock(side_effect=RedisConnectionError("down")))
+        monkeypatch.setattr("routers.budget.get_redis", lambda: conn)
+        r = app_client.post(
+            "/api/budget/reserve",
+            headers={"X-Tenant-Id": tenant},
+            json={"estimated_tokens": 41, "scope": "paid_only", "license_id": str(lic)},
+        )
+        assert r.status_code == 429, r.text
+        body = r.json()["error"]["details"]
+        reason = "redis_unavailable" if redis == "broken" else "over_budget"
+        assert (body["reason"], body["scope"]) == (reason, "paid_only")
+        assert (body["remaining_tokens"], body["cap_tokens"], body["consumed_tokens"]) == (
+            40,
+            100,
+            60,
+        )
+
+    async def test_an_archived_tenant_paid_refusal_reads_that_licences_paid_rows(
+        self, app_client, db_session_factory
+    ):
+        tenant, lic = T("po-archived"), uuid.uuid4()
+        await _seed(
+            db_session_factory,
+            make_budget(tenant=tenant, cap=1_000, consumed=300),
+            make_budget(tenant=tenant, cap=100, consumed=60, license_id=lic, scope=PAID),
+            make_budget(tenant=tenant, cap=500, consumed=5, license_id=uuid.uuid4(), scope=PAID),
+        )
+        registry = {tenant.lower(): TenantInfo(name="retired-co", archived=True)}
+        tenant_names._name_cache[tenant_names._CACHE_KEY] = registry
+        try:
+            r = app_client.post(
+                "/api/budget/reserve",
+                headers={"X-Tenant-Id": tenant},
+                json={"estimated_tokens": 1, "scope": "paid_only", "license_id": str(lic)},
+            )
+        finally:
+            tenant_names.reset_cache()
+        assert r.status_code == 429, r.text
+        body = r.json()["error"]["details"]
+        assert (body["reason"], body["scope"]) == ("tenant_archived", "paid_only")
+        assert (body["remaining_tokens"], body["cap_tokens"], body["consumed_tokens"]) == (
+            40,
+            100,
+            60,
+        )
 
     @pytest.mark.parametrize(
         "body", [{"scope": "paid"}, {"scope": "paid_only"}, {"scope": ""}, {"scope": None}]
@@ -497,6 +596,38 @@ class TestReadsAndReset:
             900,
             10.0,
         )
+
+    async def test_paid_tokens_ignore_events_excluded_from_billing(self, db_session_factory):
+        """An excluded event never reached ``token_usage``, so it must not be subtracted."""
+        from services.billing import _paid_only_tokens
+
+        f, tenant, lic = db_session_factory, T("po-excluded"), uuid.uuid4()
+
+        def event(tokens, excluded):
+            return CostEvent(
+                tenant_id=tenant,
+                license_id=lic,
+                provider="p",
+                model="m",
+                service_key="s",
+                input_tokens=tokens,
+                output_tokens=0,
+                budget_scope="paid_only",
+                excluded_from_billing=excluded,
+                created_at=datetime(2026, 3, 9, tzinfo=UTC),
+            )
+
+        await _seed(
+            f,
+            make_budget(tenant=tenant, cap=9_000, license_id=lic, scope=PAID),
+            event(600, False),
+            event(5_000, True),
+        )
+        async with f() as s:
+            tokens = await _paid_only_tokens(
+                s, tenant, start=date(2026, 3, 1), end=date(2026, 4, 1)
+            )
+        assert tokens == {str(lic): 600}
 
     def test_audit_keeps_paid_rows_out_of_the_tenant_and_shared_licence_arms(self):
         lic = uuid.uuid4()
