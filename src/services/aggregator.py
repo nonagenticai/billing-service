@@ -565,6 +565,14 @@ async def run_rollup_loop(
                     # scan when this replica next (re)acquires leadership.
                     last_daily_pass = None
                     last_diagnostic_scan = None
+                    # Guard gauges are leader-only measurements and an unlabelled
+                    # prometheus_client Gauge keeps exporting its last value for
+                    # the life of the process. Reset them to NaN on EVERY follower
+                    # tick so a retired leader cannot pin max() at a stale value
+                    # (> 0 included) after leadership hands over; NaN is ignored
+                    # by max(), so the live leader's reading is what counts.
+                    observability_metrics.truncate_guard_relations.set(float("nan"))
+                    observability_metrics.truncate_guard_missing_relations.set(float("nan"))
                     continue
 
                 wait_seconds = settings.rollup_interval_seconds
@@ -624,7 +632,7 @@ async def run_rollup_loop(
                 # 2026-09-05 and is armed, but NOTHING watched it -- a sweep of
                 # every Prometheus rule file found zero references to the guard,
                 # the trigger or billing_delete_audit, so the incident rows were
-                # found five days later by going to look. Cheap (two catalog /
+                # found five days later by going to look. Cheap (four catalog /
                 # small-table queries) and warns on a new unacknowledged TRUNCATE,
                 # so it runs EVERY leader tick rather than in the throttled
                 # diagnostic group below.

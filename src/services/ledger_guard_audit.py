@@ -29,6 +29,15 @@ the trigger or ``billing_delete_audit``. So:
 An armed control with no detector degrades to a hope the moment anyone edits the
 schema. These two gauges are the detector.
 
+⚠️ THE ALERT SIGNAL IS ``billing_truncate_guard_missing_relations``, NOT A FALL
+in ``billing_truncate_guard_relations``. Daily retention legitimately DROPs aged
+monthly partitions, each carrying the guard — measured 2026-12-30 00:02:53Z,
+``drop_old_cost_partitions`` dropped the empty ``billing_cost_events_2026_09``
+(50 -> 49 guarded relations) and the old count-fall alert fired as a false
+positive. The missing gauge counts EXISTING public base tables lacking the
+trigger over the same catalog set migrations 0018/0043 sweep, so a dropped
+relation leaves the set instead of looking like a detachment.
+
 ⛔ WHY NOT ``REVOKE TRUNCATE`` — it has been tried and it is INERT, not merely
 weak. ``billing_user`` OWNS all 14 relations (``pg_tables.tableowner``), and
 TRUNCATE rights flow from ownership, so a revoke from the owner executes and
@@ -65,6 +74,37 @@ _GUARD_COUNT_SQL = text(
     JOIN pg_class c ON c.oid = t.tgrelid
     WHERE t.tgname = 'billing_truncate_guard_trg'
       AND NOT t.tgisinternal
+    """
+)
+
+#: EXISTING public base tables that lack the guard. The set mirrors alembic
+#: 0018/0043's catalog sweep verbatim: the invariant is "every public base table
+#: carries the guard", so a relation that is DROPped (an aged partition removed
+#: by retention) stops being counted instead of looking like a detachment.
+#: Measured 2026-12-30 00:02:53Z: retention dropped the empty
+#: ``billing_cost_events_2026_09`` partition, the raw trigger count fell
+#: 50 -> 49, and the old count-fall alert fired with no guard missing at all.
+_UNGUARDED_SQL = text(
+    """
+    SELECT count(*)
+    FROM pg_class c
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace
+    WHERE ns.nspname = 'public'
+      AND c.relkind IN ('r', 'p')
+      AND c.relpersistence = 'p'
+      AND c.relname <> 'alembic_version'
+      AND NOT EXISTS (
+              SELECT 1
+                FROM pg_depend d
+               WHERE d.classid = to_regclass('pg_class')
+                 AND d.objid = c.oid
+                 AND d.deptype = 'e')
+      AND NOT EXISTS (
+              SELECT 1
+                FROM pg_trigger t
+               WHERE t.tgrelid = c.oid
+                 AND t.tgname = 'billing_truncate_guard_trg'
+                 AND NOT t.tgisinternal)
     """
 )
 
@@ -111,12 +151,14 @@ async def run_ledger_guard_audit(
         acknowledged_through = get_settings().ledger_truncate_acknowledged_through
     async with session_factory() as session:
         attached = int((await session.execute(_GUARD_COUNT_SQL)).scalar_one() or 0)
+        unguarded = int((await session.execute(_UNGUARDED_SQL)).scalar_one() or 0)
         rows = {str(op): int(n) for op, n in (await session.execute(_AUDIT_ROWS_SQL)).all() if op}
         new_truncates, newest_truncate = (
             await session.execute(_NEW_TRUNCATES_SQL, {"ack": acknowledged_through})
         ).one()
 
     observability_metrics.truncate_guard_relations.set(attached)
+    observability_metrics.truncate_guard_missing_relations.set(unguarded)
     # ⚠️ Every operation seen in THIS pass is published, and nothing else is
     # touched. A labelled Gauge keeps the last value it was given for a label it
     # no longer receives, which is correct here: ``billing_delete_audit`` is

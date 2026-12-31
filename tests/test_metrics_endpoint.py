@@ -88,6 +88,68 @@ print(json.dumps({
 """
 
 
+#: Read the truncate-guard gauges out of a FRESHLY imported observability.metrics:
+#: both the object value and the line exported to /metrics. They must be born NaN
+#: — an unlabelled prometheus_client Gauge exports 0.0 from process start, which
+#: made max() collapse to 0 during a rolling restart and rewrote the alert summary.
+_COLLECT_TRUNCATE_GUARD_AT_BOOT = """
+import json
+import math
+
+from prometheus_client import generate_latest
+
+import observability.metrics as m
+
+names = (
+    "billing_truncate_guard_relations",
+    "billing_truncate_guard_missing_relations",
+)
+nan = {}
+for gauge in (m.truncate_guard_relations, m.truncate_guard_missing_relations):
+    for fam in gauge.collect():
+        for sample in fam.samples:
+            if sample.name in names:
+                nan[sample.name] = math.isnan(sample.value)
+exported = {}
+for line in generate_latest().decode().splitlines():
+    for name in names:
+        if line.startswith(name + " "):
+            exported[name] = line.split(" ", 1)[1]
+print(json.dumps({"nan": nan, "exported": exported}))
+"""
+
+
+def test_truncate_guard_gauges_are_born_nan() -> None:
+    """Both guard gauges must be NaN at import AND exported as NaN.
+
+    This is the mutation guard for the two ``.set(float("nan"))`` lines in
+    observability.metrics: without them the gauges are born at 0.0, so a
+    follower that has never measured exports a confident 0 and ``max()`` over
+    replicas collapses to 0 during a rolling restart (measured 2026-12-30,
+    which rewrote BillingTruncateGuardDetached's summary to "0 relations, down
+    from a 4h max of 49" and reset keep_firing_for).
+    """
+    src_root = Path(om.__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-c", _COLLECT_TRUNCATE_GUARD_AT_BOOT],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+        env={**os.environ, "PYTHONPATH": str(src_root)},
+    )
+    born = json.loads(proc.stdout.strip().splitlines()[-1])
+    expected = {
+        "billing_truncate_guard_relations",
+        "billing_truncate_guard_missing_relations",
+    }
+    assert set(born["nan"]) == expected, f"boot gauges {sorted(born['nan'])} != {sorted(expected)}"
+    assert all(born["nan"].values()), f"a guard gauge was not born NaN: {born['nan']}"
+    assert born["exported"] == dict.fromkeys(expected, "NaN"), (
+        f"a guard gauge was not EXPORTED as NaN at boot: {born['exported']}"
+    )
+
+
 def test_metrics_endpoint_exposes_custom_billing_counters(app_client: TestClient) -> None:
     body = app_client.get("/metrics").text
     # All custom collectors from observability.metrics must appear in the
@@ -141,6 +203,11 @@ def test_metrics_endpoint_exposes_custom_billing_counters(app_client: TestClient
         # 2026-09-05 and nothing noticed for six days, because every signal this
         # service had measured flow and flow was healthy within the minute.
         "billing_cost_events_oldest_age_seconds",
+        # The BEFORE TRUNCATE guard's attachment count and the alert signal:
+        # existing public base tables that lack the guard. Both unlabelled and
+        # therefore exported from import (as NaN until the leader measures).
+        "billing_truncate_guard_relations",
+        "billing_truncate_guard_missing_relations",
     ]
     missing = [m for m in expected if m not in body]
     assert not missing, f"missing metrics: {missing}"
