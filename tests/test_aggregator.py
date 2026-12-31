@@ -2262,6 +2262,23 @@ class TestRollupIsLeaderGauge:
         assert value == 1.0
 
     @pytest.mark.unit
+    async def test_a_follower_resets_the_leader_only_guard_gauges_to_nan(self, test_settings):
+        """A retired leader must not keep exporting its last guard reading.
+
+        Prometheus' max() ignores NaN, so resetting to NaN on every follower
+        tick lets the live leader's value win instead of pinning a stale > 0.
+        """
+        observability_metrics.truncate_guard_relations.set(49.0)
+        observability_metrics.truncate_guard_missing_relations.set(3.0)
+        await self._run_one_tick(_NeverLeader, test_settings, _NO_DB)
+        assert observability_metrics.truncate_guard_relations._value.get() != (
+            observability_metrics.truncate_guard_relations._value.get()
+        ), "follower left billing_truncate_guard_relations at its stale value"
+        assert observability_metrics.truncate_guard_missing_relations._value.get() != (
+            observability_metrics.truncate_guard_missing_relations._value.get()
+        ), "follower left billing_truncate_guard_missing_relations at its stale value"
+
+    @pytest.mark.unit
     async def test_a_follower_publishes_zero_rather_than_staying_silent(self, test_settings):
         """A follower that never writes is indistinguishable from a dead pod.
 

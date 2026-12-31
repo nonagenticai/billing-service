@@ -10,8 +10,11 @@ halves are live on prod (verified 2026-09-10).
 rule file found **zero** references to the guard, the trigger, or
 ``billing_delete_audit``. The incident rows were discovered five days after the
 fact, by going to look. An armed control with no detector degrades to a hope the
-moment someone edits the schema — so the guard's ATTACHMENT is now a gauge, and a
-fall in it is the alert.
+moment someone edits the schema — so the guard's ATTACHMENT is now a gauge
+(``billing_truncate_guard_relations``) and the alert signal is the companion
+``billing_truncate_guard_missing_relations``: existing public base tables that
+lack the guard. A monthly partition DROP by retention is NOT a detachment and
+must not move the alert gauge.
 
 ⛔ THESE TESTS DO NOT ATTEMPT A TRUNCATE, and that is deliberate rather than a
 gap. The refusal itself is proven in ``tests/test_truncate_guard.py``; what rots
@@ -72,7 +75,7 @@ async def test_the_guard_is_counted_on_the_ledger_tables(db_session_factory) -> 
                     text(
                         "SELECT count(*) FROM pg_class c "
                         "JOIN pg_namespace ns ON ns.oid = c.relnamespace "
-                        "WHERE ns.nspname = current_schema() "
+                        "WHERE ns.nspname = 'public' "
                         "AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p' "
                         "AND c.relname <> 'alembic_version' "
                         "AND NOT EXISTS (SELECT 1 FROM pg_depend d "
@@ -103,11 +106,11 @@ async def test_dropping_a_guarded_relation_does_not_raise_the_missing_gauge(
     baseline = observability_metrics.truncate_guard_missing_relations._value.get()
 
     async with db_session_factory() as s:
-        await s.execute(text("CREATE TABLE _guard_drop_probe (id int)"))
+        await s.execute(text("CREATE TABLE public._guard_drop_probe (id int)"))
         await s.execute(
             text(
                 "CREATE TRIGGER billing_truncate_guard_trg BEFORE TRUNCATE "
-                "ON _guard_drop_probe FOR EACH STATEMENT "
+                "ON public._guard_drop_probe FOR EACH STATEMENT "
                 "EXECUTE FUNCTION public.billing_forbid_truncate()"
             )
         )
@@ -118,7 +121,7 @@ async def test_dropping_a_guarded_relation_does_not_raise_the_missing_gauge(
             "creating a guarded relation changed the missing gauge"
         )
         async with db_session_factory() as s:
-            await s.execute(text("DROP TABLE _guard_drop_probe"))
+            await s.execute(text("DROP TABLE public._guard_drop_probe"))
             await s.commit()
         await run_ledger_guard_audit(db_session_factory)
         assert observability_metrics.truncate_guard_missing_relations._value.get() == baseline, (
@@ -126,7 +129,7 @@ async def test_dropping_a_guarded_relation_does_not_raise_the_missing_gauge(
         )
     finally:
         async with db_session_factory() as s:
-            await s.execute(text("DROP TABLE IF EXISTS _guard_drop_probe"))
+            await s.execute(text("DROP TABLE IF EXISTS public._guard_drop_probe"))
             await s.commit()
 
 

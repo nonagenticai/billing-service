@@ -1916,7 +1916,9 @@ truncate_guard_relations = Gauge(
     "alert reads `billing_truncate_guard_missing_relations` instead. Initialised "
     "to NaN at import: only the rollup leader writes it, and an unlabelled "
     "prometheus_client Gauge otherwise exports 0.0 from process start, so a "
-    "rolling restart made max() collapse to 0.",
+    "rolling restart made max() collapse to 0. A follower resets it to NaN on "
+    "every follower tick (services.aggregator.run_rollup_loop) so a retired "
+    "leader cannot keep exporting a stale value after leadership hands over.",
 )
 # NaN at import -- see the gauge description above and cost_events_oldest_age_seconds
 # below for the same "no reading is not zero" rule.
@@ -1926,7 +1928,7 @@ truncate_guard_missing_relations = Gauge(
     "billing_truncate_guard_missing_relations",
     "Public billing base tables that EXIST and lack the BEFORE TRUNCATE guard "
     "trigger `billing_truncate_guard_trg`. 0 is healthy. Counted over the same "
-    "catalog set migrations 0018/0043 sweep (current schema, relkind r/p, "
+    "catalog set migrations 0018/0043 sweep (public schema, relkind r/p, "
     "permanent, not alembic_version, not extension-owned). ⚠️ THIS is the alert "
     "signal, not a fall in billing_truncate_guard_relations: daily retention "
     "legitimately DROPs whole aged partitions (each guarded), which lowered the "
@@ -1937,7 +1939,9 @@ truncate_guard_missing_relations = Gauge(
     "Published by the rollup leader on every tick from "
     "services.ledger_guard_audit.run_ledger_guard_audit. Initialised to NaN at "
     "import so a non-leader replica exports 'not measured' rather than a "
-    "confident 0; max() over replicas ignores NaN and selects the leader.",
+    "confident 0; a follower resets it to NaN on every follower tick so a "
+    "retired leader cannot pin max(); max() over replicas ignores NaN and "
+    "selects the leader.",
 )
 truncate_guard_missing_relations.set(float("nan"))
 

@@ -89,7 +89,7 @@ _UNGUARDED_SQL = text(
     SELECT count(*)
     FROM pg_class c
     JOIN pg_namespace ns ON ns.oid = c.relnamespace
-    WHERE ns.nspname = current_schema()
+    WHERE ns.nspname = 'public'
       AND c.relkind IN ('r', 'p')
       AND c.relpersistence = 'p'
       AND c.relname <> 'alembic_version'
