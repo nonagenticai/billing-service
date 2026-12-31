@@ -1971,11 +1971,13 @@ async def flush_costs(
             # debit_budget flushes each step, so the second group reads the
             # first group's consumption — the pool cannot be double-spent.
             license_debits: dict[tuple[str, uuid.UUID, BudgetScope], list[BudgetDebit]] = {}
-            # Stage debits in a canonical (sorted) (tenant, license) order so
+            # Stage debits in a canonical (sorted) (tenant, scope, license) order so
             # concurrent flushers on different replicas acquire the TokenBudget
             # FOR UPDATE locks in the SAME order — no cross-tenant deadlock cycle.
+            # Scope comes before license: every paid-only row is locked before the
+            # tenant's shared pool, which each shared group takes.
             for (tenant_id, lic_id, scope), (inp, outp) in sorted(
-                license_io.items(), key=lambda kv: (kv[0][0], str(kv[0][1]), kv[0][2])
+                license_io.items(), key=lambda kv: (kv[0][0], kv[0][2], str(kv[0][1]))
             ):
                 total = inp + outp
                 if total <= 0:

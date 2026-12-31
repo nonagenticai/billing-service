@@ -9,7 +9,9 @@ Each class is one scenario group; the ``@verify`` id is the class name.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -23,7 +25,7 @@ from budget_scope import BudgetScope, reservation_pool_id
 from db import Base
 from models.db import NULL_LICENSE_ID, CostEvent, MeteringDaily, TokenBudget, TokenUsage
 from models.domain import BudgetPeriod
-from services import tenant_names
+from services import cost_flusher, tenant_names
 from services.attribution_audit import BudgetUtilisation, summarise_budget_utilisation
 from services.budget import reserve_budget
 from services.budget_debit import debit_budget
@@ -46,6 +48,23 @@ def both_protocols(request, monkeypatch) -> bool:
     get_settings.cache_clear()
     assert get_settings().budget_require_reservation_handle is request.param
     return request.param
+
+
+# Fixed, so that A sorts before B in every run.
+LICENCE_A = uuid.UUID(int=0xA)
+LICENCE_B = uuid.UUID(int=0xB)
+
+
+def _spend(tenant: str, licence: uuid.UUID, *, paid: bool = False) -> dict:
+    """A ten-token cost event."""
+    extra = {"budget_scope": "paid_only"} if paid else {}
+    return _make_cost(
+        tenant_id=tenant,
+        license_id=str(licence),
+        input_tokens="10",
+        output_tokens="0",
+        **extra,
+    )
 
 
 async def _seed(factory, *rows: Base) -> None:
@@ -470,11 +489,73 @@ class TestSettlement:
         assert (fields["_dlq_reason"], fields["budget_scope"]) == ("invalid_budget_scope", "paid")
         assert await _consumed(f, pool) == 0
 
+    async def test_every_paid_debit_comes_before_any_shared_one(
+        self, db_session_factory, fake_redis, monkeypatch
+    ):
+        """One order for all flushers: tenant, then scope, then licence."""
+        f, tenant, a, b = db_session_factory, T("po-order"), LICENCE_A, LICENCE_B
+        await _seed(
+            f,
+            make_budget(tenant=tenant, cap=10_000),
+            make_budget(tenant=tenant, cap=1_000, license_id=b, scope=PAID),
+        )
+        order = []
+
+        async def spy(*args, **kwargs):
+            order.append((kwargs["scope"], kwargs["license_id"]))
+            return await debit_budget(*args, **kwargs)
+
+        monkeypatch.setattr(cost_flusher, "debit_budget", spy)
+        batch = [_spend(tenant, b), _spend(tenant, a), _spend(tenant, b, paid=True)]
+        assert await flush_costs(batch, f, fake_redis) == 3
+        assert order == [(PAID, b), (SHARED, a), (SHARED, b)]
+
+    async def test_two_flushers_cannot_deadlock_on_a_paid_row_and_the_pool(
+        self, db_session_factory, monkeypatch
+    ):
+        """Two real connections, each holding its first budget lock when the other asks.
+
+        Flushers that share a licence normally queue on its ``token_usage`` row first. At
+        midnight on a Monday the 1st they can hold different week and month keys, so the
+        budget locks are all that orders them.
+        """
+        f, tenant, a, b = db_session_factory, T("po-deadlock"), LICENCE_A, LICENCE_B
+        pool = make_budget(tenant=tenant, cap=10_000)
+        paid = make_budget(tenant=tenant, cap=1_000, license_id=b, scope=PAID)
+        await _seed(f, pool, paid)
+
+        period: ContextVar[date] = ContextVar("period")
+        monkeypatch.setattr(cost_flusher, "current_month_start", period.get)
+        monkeypatch.setattr(cost_flusher, "current_week_start", period.get)
+        holds_first_lock = {date(2027, 1, 1): asyncio.Event(), date(2027, 2, 1): asyncio.Event()}
+
+        async def debit_then_let_the_other_lock(*args, **kwargs):
+            done = await debit_budget(*args, **kwargs)
+            holds_first_lock[period.get()].set()
+            # The timeout is the good case: the other flusher is queued behind this one.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(1):
+                    await asyncio.gather(*(e.wait() for e in holds_first_lock.values()))
+            return done
+
+        monkeypatch.setattr(cost_flusher, "debit_budget", debit_then_let_the_other_lock)
+
+        async def flusher(day, *batch):
+            period.set(day)
+            return await flush_costs(list(batch), f, None)
+
+        before, after = holds_first_lock
+        results = await asyncio.gather(
+            flusher(before, _spend(tenant, a), _spend(tenant, b, paid=True)),
+            flusher(after, _spend(tenant, b), _spend(tenant, b, paid=True)),
+            return_exceptions=True,
+        )
+        assert results == [2, 2]
+        assert (await _consumed(f, paid), await _consumed(f, pool)) == (20, 20)
+
     async def test_paid_spend_never_reaches_a_money_budget(
         self, db_session_factory, fake_redis, monkeypatch
     ):
-        from services import cost_flusher
-
         f, tenant, lic = db_session_factory, T("po-money"), uuid.uuid4()
         paid = make_budget(tenant=tenant, cap=1_000, license_id=lic, scope=PAID)
         await _seed(f, paid)
