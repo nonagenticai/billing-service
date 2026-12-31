@@ -1909,13 +1909,37 @@ truncate_guard_relations = Gauge(
     "Ledger relations currently carrying the BEFORE TRUNCATE guard trigger "
     "`billing_truncate_guard_trg`. Measured 2026-09-10 on prod: present on "
     "billing_cost_events, billing_metering_events and every cost-events "
-    "partition. THE ALERT IS A FALL, NOT A THRESHOLD -- the absolute count grows "
-    "by one each month as `create_cost_events_partition_for` attaches the guard "
-    "to a new partition, so any fixed floor either goes stale or was never "
-    "tight. A DECREASE means a migration or a hand-edit detached the only control "
-    "standing between a wrong DSN and an empty cost ledger, which is how "
-    "2026-09-05 happened. 0 means the guard is gone entirely.",
+    "partition. ⚠️ DO NOT ALERT ON A FALL IN THIS COUNT: daily retention "
+    "legitimately DROPs aged monthly partitions, each carrying the guard "
+    "(measured 2026-12-30: drop of empty billing_cost_events_2026_09 lowered it "
+    "50 -> 49 and fired BillingTruncateGuardDetached as a false positive). The "
+    "alert reads `billing_truncate_guard_missing_relations` instead. Initialised "
+    "to NaN at import: only the rollup leader writes it, and an unlabelled "
+    "prometheus_client Gauge otherwise exports 0.0 from process start, so a "
+    "rolling restart made max() collapse to 0.",
 )
+# NaN at import -- see the gauge description above and cost_events_oldest_age_seconds
+# below for the same "no reading is not zero" rule.
+truncate_guard_relations.set(float("nan"))
+
+truncate_guard_missing_relations = Gauge(
+    "billing_truncate_guard_missing_relations",
+    "Public billing base tables that EXIST and lack the BEFORE TRUNCATE guard "
+    "trigger `billing_truncate_guard_trg`. 0 is healthy. Counted over the same "
+    "catalog set migrations 0018/0043 sweep (current schema, relkind r/p, "
+    "permanent, not alembic_version, not extension-owned). ⚠️ THIS is the alert "
+    "signal, not a fall in billing_truncate_guard_relations: daily retention "
+    "legitimately DROPs whole aged partitions (each guarded), which lowered the "
+    "raw count 50 -> 49 on 2026-12-30 00:02:53Z and fired the old fall "
+    "expression as a FALSE POSITIVE. A dropped relation no longer exists, so it "
+    "is not counted here. > 0 means an existing ledger table lost the trigger or "
+    "was born unguarded -- the condition that opens the 2026-09-05 hole. "
+    "Published by the rollup leader on every tick from "
+    "services.ledger_guard_audit.run_ledger_guard_audit. Initialised to NaN at "
+    "import so a non-leader replica exports 'not measured' rather than a "
+    "confident 0; max() over replicas ignores NaN and selects the leader.",
+)
+truncate_guard_missing_relations.set(float("nan"))
 
 delete_audit_rows = Gauge(
     "billing_delete_audit_rows",

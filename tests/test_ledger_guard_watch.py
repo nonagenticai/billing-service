@@ -65,6 +65,70 @@ async def test_the_guard_is_counted_on_the_ledger_tables(db_session_factory) -> 
     )
     assert observability_metrics.truncate_guard_relations._value.get() == expected
 
+    async with db_session_factory() as s:
+        expected_missing = int(
+            (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_class c "
+                        "JOIN pg_namespace ns ON ns.oid = c.relnamespace "
+                        "WHERE ns.nspname = current_schema() "
+                        "AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p' "
+                        "AND c.relname <> 'alembic_version' "
+                        "AND NOT EXISTS (SELECT 1 FROM pg_depend d "
+                        "WHERE d.classid = to_regclass('pg_class') AND d.objid = c.oid "
+                        "AND d.deptype = 'e') "
+                        "AND NOT EXISTS (SELECT 1 FROM pg_trigger t "
+                        "WHERE t.tgrelid = c.oid AND t.tgname = 'billing_truncate_guard_trg' "
+                        "AND NOT t.tgisinternal)"
+                    )
+                )
+            ).scalar_one()
+        )
+    assert observability_metrics.truncate_guard_missing_relations._value.get() == expected_missing
+
+
+@pytest.mark.unit
+async def test_dropping_a_guarded_relation_does_not_raise_the_missing_gauge(
+    db_session_factory,
+) -> None:
+    """A legitimately dropped relation is not a detachment.
+
+    2026-12-30: daily retention dropped the empty, aged
+    ``billing_cost_events_2026_09`` partition, the raw trigger count fell 50 -> 49
+    and the old count-fall alert fired with every surviving relation still guarded.
+    The missing gauge must stay flat when a guarded relation is created or dropped.
+    """
+    await run_ledger_guard_audit(db_session_factory)
+    baseline = observability_metrics.truncate_guard_missing_relations._value.get()
+
+    async with db_session_factory() as s:
+        await s.execute(text("CREATE TABLE _guard_drop_probe (id int)"))
+        await s.execute(
+            text(
+                "CREATE TRIGGER billing_truncate_guard_trg BEFORE TRUNCATE "
+                "ON _guard_drop_probe FOR EACH STATEMENT "
+                "EXECUTE FUNCTION public.billing_forbid_truncate()"
+            )
+        )
+        await s.commit()
+    try:
+        await run_ledger_guard_audit(db_session_factory)
+        assert observability_metrics.truncate_guard_missing_relations._value.get() == baseline, (
+            "creating a guarded relation changed the missing gauge"
+        )
+        async with db_session_factory() as s:
+            await s.execute(text("DROP TABLE _guard_drop_probe"))
+            await s.commit()
+        await run_ledger_guard_audit(db_session_factory)
+        assert observability_metrics.truncate_guard_missing_relations._value.get() == baseline, (
+            "dropping a guarded relation raised the missing gauge — a partition DROP is not a detach"
+        )
+    finally:
+        async with db_session_factory() as s:
+            await s.execute(text("DROP TABLE IF EXISTS _guard_drop_probe"))
+            await s.commit()
+
 
 @pytest.mark.unit
 async def test_a_detached_guard_is_reported_as_a_fall(db_session_factory) -> None:
@@ -80,6 +144,7 @@ async def test_a_detached_guard_is_reported_as_a_fall(db_session_factory) -> Non
     ledger is unprotected, which is the defect, not the fixture.
     """
     before, _ = await run_ledger_guard_audit(db_session_factory)
+    missing_before = observability_metrics.truncate_guard_missing_relations._value.get()
 
     async with db_session_factory() as s:
         await s.execute(
@@ -100,6 +165,10 @@ async def test_a_detached_guard_is_reported_as_a_fall(db_session_factory) -> Non
         # the gauge while returning the true count passes every assertion above.
         # Measured — that mutant survives without this line.
         assert observability_metrics.truncate_guard_relations._value.get() == after
+        assert (
+            observability_metrics.truncate_guard_missing_relations._value.get()
+            == missing_before + 1
+        ), "detaching one guard did not raise the missing gauge — the alert signal"
     finally:
         async with db_session_factory() as s:
             await s.execute(
@@ -113,6 +182,7 @@ async def test_a_detached_guard_is_reported_as_a_fall(db_session_factory) -> Non
 
     restored, _ = await run_ledger_guard_audit(db_session_factory)
     assert restored == before, "the fixture did not restore the guard it removed"
+    assert observability_metrics.truncate_guard_missing_relations._value.get() == missing_before
 
 
 @pytest.mark.unit
