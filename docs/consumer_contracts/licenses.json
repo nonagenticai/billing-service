@@ -16,6 +16,10 @@
       "sha256": "bb98876f8355d9912d9428df298494aee7e86b94cd6d469ae0ffe7dea7c84c5b"
     },
     {
+      "schema": "BudgetScope",
+      "sha256": "91bcbe2664fd4a733c7499f26090d1cf11d763d8278a9ff0374c58f440b13071"
+    },
+    {
       "schema": "MarkupRuleCreate",
       "sha256": "9b2fce5e2b26f4d409a2b39c909bceff9d8adcfc3e5899c855b450fc7e58a47d"
     },
@@ -25,7 +29,7 @@
     },
     {
       "schema": "TokenBudgetCreate",
-      "sha256": "3501c354636e5ad2a634712b8f82e9238e07873be544ca35107b131547ce9b8f"
+      "sha256": "d581fdabb2aea3e0487addd54184b4be8520668a2bfb6a73c44565cddd682a7b"
     }
   ],
   "write_gates_sha256": "6e5996f12bfe6f1086f1acf9bb107fd035ce1eda9ce5f54db8744c68853be459"

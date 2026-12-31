@@ -1,0 +1,549 @@
+"""A licence's paid-only token budget, beside the shared one.
+
+As the inference router, I want paid models to spend a separate allowance per
+licence, so that they can neither use up nor hide behind the shared budget.
+
+Each class is one scenario group; the ``@verify`` id is the class name.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import UTC, date, datetime, timedelta
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from sqlalchemy import select
+
+import observability.metrics as om
+from budget_scope import BudgetScope, reservation_pool_id
+from db import Base
+from models.db import NULL_LICENSE_ID, CostEvent, MeteringDaily, TokenBudget, TokenUsage
+from models.domain import BudgetPeriod
+from services.attribution_audit import BudgetUtilisation, summarise_budget_utilisation
+from services.budget import reserve_budget
+from services.budget_debit import debit_budget
+from services.budget_redis import _tagged_reserved_key, reserved_key
+from services.cost_flusher import flush_costs
+from settings import get_settings
+from tests._aggregator_helpers import _make_cost
+from tests._budget_factory import make_budget
+from tests.conftest import T
+
+PAID = BudgetScope.paid_only
+SHARED = BudgetScope.shared
+
+
+@pytest.fixture(params=[False, True], ids=["pooled", "by-handle"])
+def both_protocols(request, monkeypatch) -> bool:
+    """Every reservation property must hold in both Redis settlement protocols."""
+    monkeypatch.setenv("BUDGET_REQUIRE_RESERVATION_HANDLE", str(request.param).lower())
+    get_settings.cache_clear()
+    assert get_settings().budget_require_reservation_handle is request.param
+    return request.param
+
+
+async def _seed(factory, *rows: Base) -> None:
+    async with factory() as s:
+        s.add_all(rows)
+        await s.commit()
+
+
+async def _consumed(factory, row: TokenBudget) -> int:
+    async with factory() as s:
+        fresh = await s.get(TokenBudget, row.id)
+        return int(fresh.consumed_tokens)
+
+
+async def _reserve(factory, redis, tenant, tokens, *, licence=None, scope=SHARED, ttl=60):
+    async with factory() as s:
+        return await reserve_budget(s, redis, tenant, tokens, ttl, license_id=licence, scope=scope)
+
+
+async def _held(redis, armed: bool, tenant: str, scope=SHARED, licence=None) -> int:
+    key = _tagged_reserved_key if armed else reserved_key
+    return int(await redis.get(key(reservation_pool_id(tenant, scope, licence))) or 0)
+
+
+def _push(client, tenant, licence, tokens, **extra):
+    return client.post(
+        "/api/budget",
+        json={
+            "tenant_id": tenant,
+            "license_id": str(licence),
+            "budget_tokens": tokens,
+            "period": "monthly",
+            "source": "license_sync",
+            **extra,
+        },
+    )
+
+
+class TestPushKeepsTheTwoBudgetsApart:
+    def test_pushing_one_never_changes_the_other(self, app_client):
+        tenant, lic = T("po-push"), uuid.uuid4()
+        shared = _push(app_client, tenant, lic, 1_000)
+        paid = _push(app_client, tenant, lic, 50, scope="paid_only")
+        assert (shared.status_code, paid.status_code) == (201, 201), paid.text
+        assert shared.json()["data"]["scope"] == "shared"
+        assert paid.json()["data"]["scope"] == "paid_only"
+
+        assert _push(app_client, tenant, lic, 70, scope="paid_only").status_code == 201
+        assert _push(app_client, tenant, lic, 2_000).status_code == 201
+
+        listed = app_client.get(f"/api/budget/list/{tenant}").json()["data"]
+        assert {(b["scope"], b["budget_tokens"], b["active"]) for b in listed} == {
+            ("shared", 2_000, True),
+            ("paid_only", 70, True),
+        }
+
+    async def test_concurrent_first_pushes_leave_one_row_per_scope(self, db_session_factory):
+        from services.budget import upsert_license_sync_budget
+
+        tenant, lic = T("po-push-race"), uuid.uuid4()
+
+        async def push(tokens: int, scope: BudgetScope) -> None:
+            async with db_session_factory() as s:
+                await upsert_license_sync_budget(
+                    s,
+                    tenant_id=tenant,
+                    license_id=str(lic),
+                    period=BudgetPeriod.monthly,
+                    budget_tokens=tokens,
+                    scope=scope,
+                )
+                await s.commit()
+
+        await asyncio.gather(*(push(100 + i, s) for i in range(4) for s in (SHARED, PAID)))
+        async with db_session_factory() as s:
+            rows = (await s.scalars(select(TokenBudget.scope))).all()
+        assert sorted(rows) == ["paid_only", "shared"]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"scope": "paid"},
+            {"scope": "paid_only", "license_id": None, "source": "manual"},
+            {"scope": "paid_only", "license_id": str(NULL_LICENSE_ID)},
+        ],
+    )
+    def test_unknown_scope_or_missing_licence_is_422(self, app_client, body):
+        tenant = T("po-push-bad")
+        r = _push(app_client, tenant, uuid.uuid4(), 10, **body)
+        assert r.status_code == 422, r.text
+        assert app_client.get(f"/api/budget/list/{tenant}").json()["data"] == []
+
+
+class TestReserve:
+    async def test_paid_and_shared_hold_separate_pools(
+        self, db_session_factory, fake_redis, both_protocols
+    ):
+        f, tenant, a, b = db_session_factory, T("po-pools"), uuid.uuid4(), uuid.uuid4()
+        await _seed(
+            f,
+            make_budget(tenant=tenant, cap=1_000),
+            make_budget(tenant=tenant, cap=100, license_id=a, scope=PAID),
+            make_budget(tenant=tenant, cap=100, license_id=b, scope=PAID),
+        )
+        paid = await _reserve(f, fake_redis, tenant, 80, licence=a, scope=PAID)
+        assert (paid["allowed"], paid["cap_tokens"], paid["remaining_tokens"]) == (True, 100, 20)
+        assert paid["scope"] == "paid_only"
+
+        # Neither the other licence nor the shared pool lost headroom.
+        other = await _reserve(f, fake_redis, tenant, 100, licence=b, scope=PAID)
+        assert (other["allowed"], other["in_flight_reserved_tokens"]) == (True, 100)
+        shared = await _reserve(f, fake_redis, tenant, 1_000)
+        assert (shared["allowed"], shared["cap_tokens"]) == (True, 1_000)
+
+        assert await _held(fake_redis, both_protocols, tenant, PAID, a) == 80
+        assert await _held(fake_redis, both_protocols, tenant, PAID, b) == 100
+        assert await _held(fake_redis, both_protocols, tenant) == 1_000
+
+    async def test_exhausted_is_over_budget_even_with_shared_headroom(
+        self, db_session_factory, fake_redis
+    ):
+        f, tenant, lic = db_session_factory, T("po-over"), uuid.uuid4()
+        await _seed(
+            f,
+            make_budget(tenant=tenant, cap=1_000_000),
+            make_budget(tenant=tenant, cap=1_000_000, license_id=lic),
+            make_budget(tenant=tenant, cap=100, consumed=100, license_id=lic, scope=PAID),
+        )
+        for redis in (fake_redis, None):
+            r = await _reserve(f, redis, tenant, 1, licence=lic, scope=PAID)
+            assert (r["allowed"], r["reason"]) == (False, "over_budget")
+
+    async def test_no_paid_row_is_no_active_budget(self, db_session_factory, fake_redis):
+        f, tenant, lic, other = db_session_factory, T("po-none"), uuid.uuid4(), uuid.uuid4()
+        await _seed(
+            f,
+            make_budget(tenant=tenant, cap=1_000),
+            make_budget(tenant=tenant, cap=1_000, license_id=lic),
+            make_budget(tenant=tenant, cap=1_000, license_id=other, scope=PAID),
+            make_budget(tenant=T("po-none-2"), cap=1_000, license_id=lic, scope=PAID),
+        )
+        r = await _reserve(f, fake_redis, tenant, 1, licence=lic, scope=PAID)
+        assert (r["allowed"], r["reason"]) == (False, "no_active_budget")
+
+    async def test_a_paid_row_alone_gives_a_legacy_caller_nothing(
+        self, db_session_factory, fake_redis
+    ):
+        f, tenant, lic = db_session_factory, T("po-legacy"), uuid.uuid4()
+        await _seed(f, make_budget(tenant=tenant, cap=1_000, license_id=lic, scope=PAID))
+        for licence in (None, lic):
+            r = await _reserve(f, fake_redis, tenant, 1, licence=licence)
+            assert (r["allowed"], r["reason"]) == (False, "no_active_budget")
+
+    async def test_concurrent_reserves_never_overcommit(
+        self, db_session_factory, fake_redis, both_protocols
+    ):
+        f, tenant, lic = db_session_factory, T("po-race"), uuid.uuid4()
+        await _seed(
+            f,
+            make_budget(tenant=tenant, cap=1_000_000),
+            make_budget(tenant=tenant, cap=1_000, license_id=lic, scope=PAID),
+        )
+        results = await asyncio.gather(
+            *(_reserve(f, fake_redis, tenant, 300, licence=lic, scope=PAID) for _ in range(12)),
+            *(_reserve(f, fake_redis, tenant, 300) for _ in range(4)),
+        )
+        paid, shared = results[:12], results[12:]
+        assert sum(r["allowed"] for r in paid) == 3
+        assert {r["reason"] for r in paid if not r["allowed"]} == {"over_budget"}
+        assert all(r["allowed"] for r in shared)
+        assert await _held(fake_redis, both_protocols, tenant, PAID, lic) == 900
+
+    async def test_an_expired_hold_frees_only_its_own_pool(
+        self, db_session_factory, fake_redis, both_protocols
+    ):
+        f, tenant, lic = db_session_factory, T("po-expiry"), uuid.uuid4()
+        await _seed(
+            f,
+            make_budget(tenant=tenant, cap=1_000),
+            make_budget(tenant=tenant, cap=100, license_id=lic, scope=PAID),
+        )
+        assert (await _reserve(f, fake_redis, tenant, 500))["allowed"]
+        assert (await _reserve(f, fake_redis, tenant, 100, licence=lic, scope=PAID, ttl=1))[
+            "allowed"
+        ]
+        full = await _reserve(f, fake_redis, tenant, 1, licence=lic, scope=PAID)
+        assert full["reason"] == "over_budget"
+
+        await asyncio.sleep(2.1)
+        assert (await _reserve(f, fake_redis, tenant, 100, licence=lic, scope=PAID))["allowed"]
+        assert await _held(fake_redis, both_protocols, tenant) == 500
+
+
+class TestReserveRoute:
+    async def test_refusals_carry_scope_and_reason(self, app_client, db_session_factory):
+        tenant, lic = T("po-route"), uuid.uuid4()
+        await _seed(
+            db_session_factory,
+            make_budget(tenant=tenant, cap=1_000),
+            make_budget(tenant=tenant, cap=100, consumed=95, license_id=lic, scope=PAID),
+        )
+        shared_metric = om.budget_reserve_refused_total.labels(reason="over_budget")._value
+        paid_metric = om.paid_only_budget_reserve_refused_total.labels(reason="over_budget")._value
+        before = shared_metric.get(), paid_metric.get()
+
+        def post(**body):
+            return app_client.post(
+                "/api/budget/reserve",
+                headers={"X-Tenant-Id": tenant},
+                json={"estimated_tokens": 10, **body},
+            )
+
+        ok = post()
+        assert ok.status_code == 200 and ok.json()["data"]["scope"] == "shared"
+
+        over = post(scope="paid_only", license_id=str(lic))
+        detail = over.json()["error"]["details"]
+        assert over.status_code == 429
+        assert (detail["reason"], detail["scope"], detail["remaining_tokens"]) == (
+            "over_budget",
+            "paid_only",
+            5,
+        )
+        missing = post(scope="paid_only", license_id=str(uuid.uuid4()))
+        assert missing.status_code == 429
+        assert missing.json()["error"]["details"]["reason"] == "no_active_budget"
+        assert (shared_metric.get(), paid_metric.get()) == (before[0], before[1] + 1)
+
+    @pytest.mark.parametrize(
+        "body", [{"scope": "paid"}, {"scope": "paid_only"}, {"scope": ""}, {"scope": None}]
+    )
+    async def test_a_bad_scope_is_refused_not_ignored(self, app_client, db_session_factory, body):
+        tenant = T("po-route-bad")
+        await _seed(db_session_factory, make_budget(tenant=tenant, cap=1_000))
+        r = app_client.post(
+            "/api/budget/reserve",
+            headers={"X-Tenant-Id": tenant},
+            json={"estimated_tokens": 10, **body},
+        )
+        assert r.status_code == 422, r.text
+
+
+class TestSettlement:
+    async def test_paid_spend_debits_and_releases_only_the_paid_budget(
+        self, db_session_factory, fake_redis, both_protocols
+    ):
+        f, tenant, a, b = db_session_factory, T("po-settle"), uuid.uuid4(), uuid.uuid4()
+        pool = make_budget(tenant=tenant, cap=10_000)
+        own = make_budget(tenant=tenant, cap=10_000, license_id=a)
+        paid_a = make_budget(tenant=tenant, cap=1_000, license_id=a, scope=PAID)
+        paid_b = make_budget(tenant=tenant, cap=1_000, license_id=b, scope=PAID)
+        await _seed(f, pool, own, paid_a, paid_b)
+
+        held = await _reserve(f, fake_redis, tenant, 300, licence=a, scope=PAID)
+        await _reserve(f, fake_redis, tenant, 400, licence=b, scope=PAID)
+        shared_hold = await _reserve(f, fake_redis, tenant, 500)
+
+        def event(msg, tokens, hold, **kw):
+            return _make_cost(
+                _msg_id=msg,
+                _stream_name="billing:costs",
+                tenant_id=tenant,
+                license_id=str(a),
+                input_tokens=str(tokens),
+                output_tokens="0",
+                reservation_id=hold["reservation_id"],
+                **kw,
+            )
+
+        batch = [
+            event("66-1", 300, held, budget_scope="paid_only"),
+            event("66-2", 70, shared_hold),
+        ]
+        assert await flush_costs(list(batch), f, fake_redis) == 2
+        assert await flush_costs(list(batch), f, fake_redis) == 0  # redelivery
+
+        assert await _consumed(f, paid_a) == 300
+        assert await _consumed(f, paid_b) == 0
+        assert await _consumed(f, pool) + await _consumed(f, own) == 70
+        assert await _held(fake_redis, both_protocols, tenant, PAID, a) == 0
+        assert await _held(fake_redis, both_protocols, tenant, PAID, b) == 400
+        # By handle the whole hold goes; pooled, only the tokens actually debited.
+        assert await _held(fake_redis, both_protocols, tenant) == (
+            500 - 70 if not both_protocols else 500 - 500
+        )
+        async with f() as s:
+            stored = (await s.execute(select(CostEvent.input_tokens, CostEvent.budget_scope))).all()
+        assert sorted(stored) == [(70, None), (300, "paid_only")]
+
+    async def test_overspend_stays_on_the_paid_row(self, db_session_factory):
+        f, tenant, lic = db_session_factory, T("po-oversold"), uuid.uuid4()
+        pool = make_budget(tenant=tenant, cap=10_000)
+        paid = make_budget(tenant=tenant, cap=100, license_id=lic, scope=PAID)
+        await _seed(f, pool, paid)
+        async with f() as s:
+            await debit_budget(s, None, tenant, 250, license_id=lic, scope=PAID)
+        assert (await _consumed(f, paid), await _consumed(f, pool)) == (250, 0)
+
+    @pytest.mark.parametrize("with_licence", [True, False])
+    async def test_paid_spend_without_a_paid_row_debits_nothing(
+        self, db_session_factory, fake_redis, with_licence
+    ):
+        f, tenant, lic = db_session_factory, T("po-nobudget"), uuid.uuid4()
+        pool = make_budget(tenant=tenant, cap=10_000)
+        own = make_budget(tenant=tenant, cap=10_000, license_id=lic)
+        await _seed(f, pool, own)
+        paid = om.paid_only_budget_debits_total.labels(outcome="no_budget")._value
+        shared = om.budget_debits_total.labels(outcome="no_budget")._value
+        before = paid.get(), shared.get()
+        event = _make_cost(
+            tenant_id=tenant,
+            license_id=str(lic) if with_licence else "",
+            input_tokens="500",
+            budget_scope="paid_only",
+        )
+        assert await flush_costs([event], f, fake_redis) == 1  # stored and billed
+        assert (await _consumed(f, pool), await _consumed(f, own)) == (0, 0)
+        assert (paid.get(), shared.get()) == (before[0] + 1, before[1])
+
+    async def test_an_unknown_scope_is_dead_lettered(self, db_session_factory, fake_redis):
+        f, tenant = db_session_factory, T("po-badscope")
+        pool = make_budget(tenant=tenant, cap=10_000)
+        await _seed(f, pool)
+        event = _make_cost(tenant_id=tenant, input_tokens="500", budget_scope="paid", _msg_id="7-1")
+        assert await flush_costs([event], f, fake_redis, dead_letter_stream="dlq") == 0
+        ((_id, fields),) = await fake_redis.xrange("dlq")
+        assert (fields["_dlq_reason"], fields["budget_scope"]) == ("invalid_budget_scope", "paid")
+        assert await _consumed(f, pool) == 0
+
+    async def test_paid_spend_never_reaches_a_money_budget(
+        self, db_session_factory, fake_redis, monkeypatch
+    ):
+        from services import cost_flusher
+
+        f, tenant, lic = db_session_factory, T("po-money"), uuid.uuid4()
+        paid = make_budget(tenant=tenant, cap=1_000, license_id=lic, scope=PAID)
+        await _seed(f, paid)
+        debit = AsyncMock()
+        monkeypatch.setattr(cost_flusher.money_svc, "debit_money_budget", debit)
+        monkeypatch.setattr(
+            cost_flusher.money_svc, "tenant_budget_units", AsyncMock(return_value={tenant: "money"})
+        )
+        event = _make_cost(
+            tenant_id=tenant,
+            license_id=str(lic),
+            input_tokens="40",
+            output_tokens="0",
+            usage_extra='{"setup": 1}',
+            budget_scope="paid_only",
+        )
+        assert await flush_costs([event], f, fake_redis) == 1
+        debit.assert_not_awaited()
+        assert await _consumed(f, paid) == 40
+
+
+class TestReadsAndReset:
+    async def test_aggregate_reports_each_scope_apart(self, app_client, db_session_factory):
+        tenant, a, b = T("po-status"), uuid.uuid4(), uuid.uuid4()
+        await _seed(
+            db_session_factory,
+            make_budget(tenant=tenant, cap=1_000, consumed=100),
+            make_budget(tenant=tenant, cap=500, consumed=200, license_id=a, scope=PAID),
+            make_budget(tenant=tenant, cap=300, license_id=b, scope=PAID),
+        )
+        for path in (f"check?tenant_id={tenant}", f"status/{tenant}"):
+            data = app_client.get(f"/api/budget/{path}").json()["data"]
+            assert (data["total_remaining"], data["budget_count"]) == (900, 1)
+            assert [x["scope"] for x in data["budgets"]] == ["shared"]
+            assert {
+                (x["license_id"], x["remaining_tokens"], x["scope"])
+                for x in data["paid_only_budgets"]
+            } == {(str(a), 300, "paid_only"), (str(b), 300, "paid_only")}
+
+    async def test_reset_touches_only_the_named_scope(self, app_client, db_session_factory):
+        f, tenant, a, b = db_session_factory, T("po-reset"), uuid.uuid4(), uuid.uuid4()
+        pool = make_budget(tenant=tenant, cap=1_000, consumed=10)
+        paid_a = make_budget(tenant=tenant, cap=1_000, consumed=20, license_id=a, scope=PAID)
+        paid_b = make_budget(tenant=tenant, cap=1_000, consumed=30, license_id=b, scope=PAID)
+        await _seed(f, pool, paid_a, paid_b)
+
+        async def consumed():
+            return [await _consumed(f, r) for r in (pool, paid_a, paid_b)]
+
+        def reset(**body):
+            return app_client.post(f"/api/budget/reset/{tenant}", json=body)
+
+        assert reset().json()["data"]["previous_consumed_total"] == 10
+        assert await consumed() == [0, 20, 30]
+        one = reset(scope="paid_only", license_id=str(a)).json()["data"]
+        assert one["budget_ids"] == [str(paid_a.id)]
+        assert await consumed() == [0, 0, 30]
+        assert reset(scope="paid_only", license_id=str(uuid.uuid4())).status_code == 404
+        for bad in ({"scope": "paid_only"}, {"scope": "paid"}, {"license_id": str(a)}):
+            assert reset(**bad).status_code == 422
+        assert await consumed() == [0, 0, 30]
+
+    @patch("services.billing.fetch_licenses", new_callable=AsyncMock)
+    async def test_monthly_report_keeps_paid_tokens_out_of_the_shared_budget(
+        self, mock_fetch, db_session_factory, test_settings
+    ):
+        from services.billing import generate_billing
+
+        mock_fetch.return_value = []
+        f, tenant, lic = db_session_factory, T("po-report"), uuid.uuid4()
+        event = {"provider": "p", "model": "m", "service_key": "s", "output_tokens": 0}
+        in_month = datetime(2026, 3, 9, tzinfo=UTC)
+        await _seed(
+            f,
+            make_budget(tenant=tenant, cap=1_000, license_id=lic, starts_at=in_month),
+            make_budget(tenant=tenant, cap=9_000, license_id=lic, scope=PAID, starts_at=in_month),
+            MeteringDaily(
+                tenant_id=tenant,
+                license_id=lic,
+                app_id=uuid.uuid4(),
+                plan_id=uuid.uuid4(),
+                service_key="s",
+                bucket_date=date(2026, 3, 9),
+                request_count=1,
+                denied_count=0,
+            ),
+            TokenUsage(
+                tenant_id=tenant,
+                license_id=lic,
+                period_type="monthly",
+                period_start=date(2026, 3, 1),
+                input_tokens=700,
+                output_tokens=0,
+                total_tokens=700,
+            ),
+            CostEvent(
+                tenant_id=tenant,
+                license_id=lic,
+                input_tokens=600,
+                budget_scope="paid_only",
+                created_at=in_month,
+                **event,
+            ),
+            CostEvent(
+                tenant_id=tenant,
+                license_id=lic,
+                input_tokens=5_000,
+                budget_scope="paid_only",
+                created_at=in_month + timedelta(days=40),
+                **event,
+            ),
+        )
+        async with f() as s:
+            report = await generate_billing(tenant, "2026-03", s, test_settings)
+        tokens = report["licenses"][0]["tokens"]
+        assert tokens["input_tokens"] == 700
+        assert (tokens["budget_tokens"], tokens["budget_remaining"], tokens["budget_pct"]) == (
+            1_000,
+            900,
+            10.0,
+        )
+
+    def test_audit_keeps_paid_rows_out_of_the_tenant_and_shared_licence_arms(self):
+        lic = uuid.uuid4()
+
+        def row(cap, consumed, scope, licence):
+            return BudgetUtilisation(
+                budget_id=uuid.uuid4(),
+                tenant_id="t",
+                budget_tokens=cap,
+                consumed_tokens=consumed,
+                stale=False,
+                license_id=licence,
+                scope=scope,
+            )
+
+        shared = [row(1_000, 100, SHARED, NULL_LICENSE_ID), row(1_000, 100, SHARED, lic)]
+        now = datetime.now(UTC)
+        base = summarise_budget_utilisation(shared, now)
+        both = summarise_budget_utilisation([*shared, row(100, 200, PAID, lic)], now)
+        assert (both.tenant_max_ratio, both.tenants_over_limit) == (base.tenant_max_ratio, 0)
+        assert (both.licences_considered, both.licences_over_limit) == (
+            base.licences_considered + 1,
+            1,
+        )
+        assert (both.over_limit, both.licence_max_ratio) == (1, 2.0)
+
+    async def test_audit_loader_reads_the_scope(self, db_session_factory):
+        from services.attribution_audit import _BUDGETS_SQL
+
+        f, tenant = db_session_factory, T("po-audit")
+        await _seed(f, make_budget(tenant=tenant, cap=1, license_id=uuid.uuid4(), scope=PAID))
+        async with f() as s:
+            assert [r.scope for r in (await s.execute(_BUDGETS_SQL)).all()] == ["paid_only"]
+
+    def test_duplicate_cleanup_does_not_pair_the_two_scopes(self):
+        from scripts.cleanup_duplicate_budgets import BudgetRow, group_rows
+
+        def row(scope):
+            return BudgetRow(
+                id=str(uuid.uuid4()),
+                tenant_id="t",
+                license_id="l",
+                period="monthly",
+                source="license_sync",
+                consumed_tokens=0,
+                created_at=datetime.now(UTC),
+                scope=scope,
+            )
+
+        assert [len(g) for g in group_rows([row("shared"), row("paid_only")]).values()] == [1, 1]

@@ -7,6 +7,7 @@ from decimal import Decimal
 import httpx
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request
+from prometheus_client import Counter
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth_deps import (
@@ -16,6 +17,7 @@ from auth_deps import (
     require_tenant,
     resolve_tenant_or_400,
 )
+from budget_scope import BudgetScope
 from db import get_session
 from models.db import ACTIVE_LICENSE_STATUS, LICENSE_STATUSES, NULL_LICENSE_ID
 from models.domain import (
@@ -31,7 +33,11 @@ from models.domain import (
     TokenBudgetStatus,
     envelope,
 )
-from observability.metrics import BUDGET_RESERVE_REFUSAL_REASONS, budget_reserve_refused_total
+from observability.metrics import (
+    BUDGET_RESERVE_REFUSAL_REASONS,
+    budget_reserve_refused_total,
+    paid_only_budget_reserve_refused_total,
+)
 from redis_client import get_redis
 from service_auth import ServiceTokenProvider
 from services.app_registry import sync_app_registry
@@ -109,6 +115,7 @@ def _budget_to_response(budget) -> TokenBudgetResponse:
         # so the API response agrees with the reserve gate and the status view.
         consumed_tokens=Decimal(effective_consumed(budget, datetime.now(UTC))),
         source=budget.source,
+        scope=budget.scope,
     )
 
 
@@ -119,7 +126,15 @@ def _aggregate_to_response(agg: dict) -> BudgetAggregateStatus:
         budget_count=agg["budget_count"],
         next_expiry=agg["next_expiry"],
         budgets=[TokenBudgetStatus(**b) for b in agg["budgets"]],
+        paid_only_budgets=[TokenBudgetStatus(**b) for b in agg["paid_only_budgets"]],
     )
+
+
+def _reserve_refused_counter(scope: BudgetScope) -> Counter:
+    """Paid-only refusals are counted apart, so the shared series keeps its meaning."""
+    if scope is BudgetScope.paid_only:
+        return paid_only_budget_reserve_refused_total
+    return budget_reserve_refused_total
 
 
 @router.get(
@@ -250,13 +265,16 @@ async def reserve_tenant_budget(
         # cascade and would read as a fake overspend.
         agg = await check_budget_aggregate(session, actor_tenant)
         rows = agg["budgets"]
+        if body.scope is BudgetScope.paid_only:
+            rows = [b for b in agg["paid_only_budgets"] if b["license_id"] == str(license_uuid)]
         refused = BudgetReserveResponse(
             allowed=False,
             tenant_id=actor_tenant,
+            scope=body.scope,
             # A refused reservation holds nothing, so it can never carry a handle.
             reservation_id=None,
             reserved_tokens=0,
-            remaining_tokens=agg["total_remaining"],
+            remaining_tokens=sum(int(b["remaining_tokens"]) for b in rows),
             cap_tokens=sum(int(b["budget_tokens"]) for b in rows),
             consumed_tokens=sum(int(b["used_tokens"]) for b in rows),
             in_flight_reserved_tokens=0,
@@ -265,7 +283,7 @@ async def reserve_tenant_budget(
         # Real numbers in the body rather than zeros: a human reading this 429
         # must not be told the tenant has a cap of 0, which would read as a
         # configuration fault instead of a deliberate refusal.
-        budget_reserve_refused_total.labels(reason="tenant_archived").inc()
+        _reserve_refused_counter(body.scope).labels(reason="tenant_archived").inc()
         logger.info(
             "budget_reserve_refused_tenant_archived",
             tenant_id=redact_tenant_id(actor_tenant),
@@ -279,6 +297,7 @@ async def reserve_tenant_budget(
         estimated_tokens=body.estimated_tokens,
         ttl_seconds=body.ttl_seconds,
         license_id=license_uuid,
+        scope=body.scope,
     )
 
     response = BudgetReserveResponse(**result)
@@ -287,7 +306,7 @@ async def reserve_tenant_budget(
         # one, labelled apart. `reason` is clamped to the known tuple so a new
         # literal in budget_redis.py cannot silently create an unbounded label.
         reason = response.reason if response.reason in BUDGET_RESERVE_REFUSAL_REASONS else "other"
-        budget_reserve_refused_total.labels(reason=reason).inc()
+        _reserve_refused_counter(body.scope).labels(reason=reason).inc()
         # FastAPI doesn't let us return a non-200 status while keeping the
         # response_model body shape via plain return; use HTTPException with
         # the model dumped as detail. Caller still gets full JSON body
@@ -407,7 +426,7 @@ async def create_token_budget(
 
     Stacking semantics by source:
       - source='license_sync': idempotent upsert keyed on
-        (tenant_id, license_id, period, source='license_sync'). Preserves
+        (license_id, period, scope, source='license_sync'). Preserves
         consumed_tokens. Audit-logs as `budget.update` on reconcile, else
         `budget.create`. This is the dedup point that prevents the
         license-issuance + sync-from-licenses double-budget bug.
@@ -438,6 +457,7 @@ async def create_token_budget(
                 budget_tokens=data.budget_tokens,
                 includes_input=data.includes_input,
                 includes_output=data.includes_output,
+                scope=data.scope,
             )
         else:
             budget = await create_budget(
@@ -451,6 +471,7 @@ async def create_token_budget(
                 starts_at=data.starts_at,
                 expires_at=data.expires_at,
                 source=data.source,
+                scope=data.scope,
                 session=session,
             )
             created = True
@@ -557,6 +578,7 @@ async def topup_tenant_budget(
             starts_at=data.starts_at,
             expires_at=data.expires_at,
             source="topup",
+            scope=data.scope,
             session=session,
         )
     except UnregisteredTenantError as exc:
@@ -594,7 +616,10 @@ async def reset_tenant_budget(
     session: AsyncSession = Depends(get_session),
     _user: dict = Depends(require_internal),
 ) -> dict:
-    """Zero the current-period consumption of every ACTIVE budget a tenant holds.
+    """Zero the current-period consumption of a tenant's ACTIVE shared budgets.
+
+    A paid-only budget is reset only when the body names it (``scope='paid_only'``
+    plus ``license_id``), and then nothing else is.
 
     ⛔ INTERNAL BY CONSTRUCTION — ``require_internal`` (a verified Keycloak
     SERVICE-ACCOUNT token), never ``require_tenant``. A licence token is held
@@ -622,7 +647,14 @@ async def reset_tenant_budget(
     tenant_id = resolve_tenant_or_400(tenant_id)
 
     now = datetime.now(UTC)
-    rows = await _select_active_budgets(session, tenant_id, now, lock=False)
+    rows = await _select_active_budgets(
+        session,
+        tenant_id,
+        now,
+        lock=False,
+        license_id=uuid.UUID(body.license_id) if body.license_id else None,
+        scope=body.scope,
+    )
     if not rows:
         raise HTTPException(status_code=404, detail="no_active_budgets")
 
@@ -662,6 +694,7 @@ async def reset_tenant_budget(
                 # Accepted-and-ignored would make `reason` a lie: the field
                 # exists to say WHY the allowance was handed back.
                 "reason": body.reason,
+                "scope": body.scope,
             },
         )
         reset_ids.append(str(row.id))

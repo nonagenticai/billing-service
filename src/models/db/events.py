@@ -462,6 +462,9 @@ class CostEvent(Base):
     # judgement from ``event_ts`` above, which earns its partial index by serving
     # direct range scans (reprice windows, audits). Do not add one by analogy.
     reservation_id: Mapped[uuid.UUID | None] = mapped_column(DBUUID(), nullable=True)
+    # Which token allowance the emitter said this call spends (alembic 0066, see
+    # ``budget_scope``). NULL = it named none, which settles as ``shared``.
+    budget_scope: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )

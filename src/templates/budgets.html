@@ -44,6 +44,7 @@
       <thead>
         <tr>
           <th>License</th>
+          <th>Scope</th>
           <th>Period</th>
           <th>Budget</th>
           <th>Used</th>
@@ -57,6 +58,7 @@
         {% for b in tenant_budgets %}
         <tr>
           <td class="mono">{{ (b.license_id or 'tenant-wide')[:16] }}{% if b.license_id and b.license_id|length > 16 %}...{% endif %}</td>
+          <td>{{ b.scope }}</td>
           <td>{{ b.period }}</td>
           <td class="mono">{{ "{:,}".format(b.budget_tokens) }}</td>
           <td class="mono">{{ "{:,}".format(b.used_tokens) }}</td>

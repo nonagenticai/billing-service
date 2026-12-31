@@ -204,6 +204,6 @@ def test_group_rows_keys_on_tenant_license_period():
     c = _row(rid="c", tenant=T("t1"), license_id="L1", period="weekly")
     d = _row(rid="d", tenant=T("t2"), license_id="L1", period="monthly")
     grouped = group_rows([a, b, c, d])
-    assert grouped[(T("t1"), "L1", "monthly")] == [a, b]
-    assert grouped[(T("t1"), "L1", "weekly")] == [c]
-    assert grouped[(T("t2"), "L1", "monthly")] == [d]
+    assert grouped[(T("t1"), "L1", "monthly", "shared")] == [a, b]
+    assert grouped[(T("t1"), "L1", "weekly", "shared")] == [c]
+    assert grouped[(T("t2"), "L1", "monthly", "shared")] == [d]

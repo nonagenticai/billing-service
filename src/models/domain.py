@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import Request
 from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
 
+from budget_scope import BudgetScope, require_paid_only_licence
 from tenancy import canonical_tenant_id
 
 
@@ -590,6 +591,12 @@ class ProvisionalCostResponse(ProjectCostProvisional):
 # --- Token Budget ---
 
 
+def _check_scope_licence(scope: BudgetScope, license_id: str | None) -> None:
+    """422 a paid-only request that names no licence, before it reaches the database."""
+    if scope is BudgetScope.paid_only:
+        require_paid_only_licence(UUID(license_id) if license_id else None)
+
+
 class TokenBudgetCreate(BaseModel):
     tenant_id: TenantId
     license_id: str | None = None
@@ -613,6 +620,12 @@ class TokenBudgetCreate(BaseModel):
     starts_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: datetime | None = None
     source: str = "manual"
+    scope: BudgetScope = BudgetScope.shared
+
+    @model_validator(mode="after")
+    def _paid_only_names_a_licence(self) -> TokenBudgetCreate:
+        _check_scope_licence(self.scope, self.license_id)
+        return self
 
 
 class TokenBudgetResponse(BaseModel):
@@ -629,6 +642,7 @@ class TokenBudgetResponse(BaseModel):
     expires_at: datetime | None = None
     consumed_tokens: Decimal = Decimal("0")
     source: str = "manual"
+    scope: BudgetScope = BudgetScope.shared
 
 
 class TokenBudgetStatus(BaseModel):
@@ -645,16 +659,22 @@ class TokenBudgetStatus(BaseModel):
     starts_at: datetime | None = None
     expires_at: datetime | None = None
     source: str = "manual"
+    scope: BudgetScope = BudgetScope.shared
 
 
 class BudgetAggregateStatus(BaseModel):
-    """Tenant-level aggregate across all currently-active stacked budgets."""
+    """Tenant-level aggregate across all currently-active stacked budgets.
+
+    The totals and ``budgets`` cover the shared allowance only. Paid-only budgets are
+    listed apart: each belongs to one licence, so summing them means nothing.
+    """
 
     tenant_id: str
     total_remaining: int
     budget_count: int
     next_expiry: datetime | None = None
     budgets: list[TokenBudgetStatus] = []
+    paid_only_budgets: list[TokenBudgetStatus] = []
 
 
 class BudgetReserveRequest(BaseModel):
@@ -670,7 +690,11 @@ class BudgetReserveRequest(BaseModel):
 
     license_id: str | None = Field(
         default=None,
-        description="Optional license scope. If unset, all active budgets for the tenant are pooled.",
+        description="Optional license scope. If unset, all active shared budgets for the tenant are pooled. Required when scope='paid_only'.",
+    )
+    scope: BudgetScope = Field(
+        default=BudgetScope.shared,
+        description="Which allowance to reserve from. 'paid_only' uses only the paid-only budget of `license_id` and never falls back to the shared one. An unknown value is a 422.",
     )
     estimated_tokens: int = Field(
         gt=0,
@@ -683,12 +707,18 @@ class BudgetReserveRequest(BaseModel):
         description="How long the reservation is held before auto-expiring (clamped 5-600s).",
     )
 
+    @model_validator(mode="after")
+    def _paid_only_names_a_licence(self) -> BudgetReserveRequest:
+        _check_scope_licence(self.scope, self.license_id)
+        return self
+
 
 class BudgetReserveResponse(BaseModel):
     """Result of a budget reservation attempt."""
 
     allowed: bool
     tenant_id: str
+    scope: BudgetScope = BudgetScope.shared
     reservation_id: str | None = Field(
         default=None,
         description="Opaque per-reservation handle minted on success, in BOTH settlement modes. ⭐ CORRECTED: this used to read 'NULL while BUDGET_REQUIRE_RESERVATION_HANDLE is off', which was the measure-before-arming deadlock — the handle could not be observed end-to-end until the flag that changes settlement was already armed. A handle is now minted and recorded on every ADMITTED reserve; the flag selects only whether a settlement drains by identity or by anonymous pool. NULL on deny (nothing was held, so there is nothing to discharge) and NULL if the hold could not be recorded — a non-NULL value attests that a hold EXISTS, never that one was intended. Pass it back at settlement (on the cost event's `reservation_id`) so a release drains only this reservation. It is the canonical dashed UUID form and MUST be round-tripped verbatim: it is stored in a Postgres `uuid` column and compared byte-for-byte at settlement.",
@@ -717,9 +747,22 @@ class BudgetResetRequest(BaseModel):
     It is the only human context the trail will ever carry for a write that
     hands a tenant back its whole allowance, so a caller that has one should
     send it.
+
+    Without ``scope`` only the shared budgets are reset. ``scope='paid_only'`` resets
+    one licence's paid-only budget and needs ``license_id``; ``license_id`` without it
+    is refused rather than ignored.
     """
 
     reason: str | None = None
+    scope: BudgetScope = BudgetScope.shared
+    license_id: str | None = None
+
+    @model_validator(mode="after")
+    def _licence_goes_with_paid_only(self) -> BudgetResetRequest:
+        _check_scope_licence(self.scope, self.license_id)
+        if self.scope is not BudgetScope.paid_only and self.license_id is not None:
+            raise ValueError("license_id applies only to scope='paid_only'")
+        return self
 
 
 class BudgetResetResponse(BaseModel):

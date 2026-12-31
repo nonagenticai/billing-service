@@ -63,6 +63,7 @@ def test_licenses_vendored_schemas_are_unchanged_or_their_pin_was_moved() -> Non
     assert set(pins) == {
         "AccessChargeCreate",
         "BudgetPeriod",
+        "BudgetScope",
         "MarkupRuleCreate",
         "QuotaConfigRequest",
         "TokenBudgetCreate",

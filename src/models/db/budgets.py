@@ -24,6 +24,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from budget_scope import BudgetScope
 from db import Base
 
 from ._common import DBUUID, NULL_LICENSE_ID, _new_uuid, _utcnow
@@ -78,6 +79,11 @@ class TokenBudget(Base):
     source: Mapped[str] = mapped_column(
         String(64), nullable=False, default="manual", server_default="manual"
     )
+    # Which allowance this row is (alembic 0066, see ``budget_scope``). A paid_only
+    # row is reached only by naming the scope and never pools with shared rows.
+    scope: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=BudgetScope.shared, server_default="shared"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )
@@ -94,6 +100,23 @@ class TokenBudget(Base):
             "expires_at",
         ),
         Index("ix_token_budgets_tenant_name", "tenant_name"),
+        # services.budget_crud._select_active_license_sync_budget mirrors this key.
+        Index(
+            "uq_token_budgets_license_sync_scope_active",
+            "license_id",
+            "period",
+            "scope",
+            unique=True,
+            postgresql_where=text(
+                "source = 'license_sync' AND active "
+                "AND license_id <> '00000000-0000-0000-0000-000000000000'::uuid"
+            ),
+        ),
+        CheckConstraint("scope IN ('shared', 'paid_only')", name="ck_token_budgets_scope"),
+        CheckConstraint(
+            "scope <> 'paid_only' OR license_id <> '00000000-0000-0000-0000-000000000000'::uuid",
+            name="ck_token_budgets_paid_only_licence",
+        ),
     )
 
 

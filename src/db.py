@@ -48,6 +48,14 @@ ADDITIVE_MIGRATIONS: tuple[str, ...] = (
     "WHEN period = 'monthly' THEN date_trunc('month', starts_at AT TIME ZONE 'UTC')::date "
     "WHEN period = 'weekly' THEN date_trunc('week', starts_at AT TIME ZONE 'UTC')::date "
     "END WHERE consumed_period_start IS NULL AND period IN ('monthly', 'weekly')",
+    # --- paid-only budget scope (alembic 0066) -------------------------------
+    # Every ORM read of token_budgets selects ``scope`` and every cost INSERT names
+    # ``budget_scope``, so a pod ahead of the migration needs both columns.
+    # Byte-identical to 0066. Its CHECKs and the unique-index swap stay in the chain;
+    # until they run, a paid-only push fails on the old key instead of overwriting.
+    "ALTER TABLE token_budgets "
+    "ADD COLUMN IF NOT EXISTS scope VARCHAR(16) NOT NULL DEFAULT 'shared'",
+    "ALTER TABLE billing_cost_events ADD COLUMN IF NOT EXISTS budget_scope VARCHAR(16)",
     "CREATE INDEX IF NOT EXISTS ix_tokenbudget_active_drain "
     "ON token_budgets (tenant_id, active, priority, expires_at)",
     # --- CostEvent: cost_usd_hint and pricing_id ---

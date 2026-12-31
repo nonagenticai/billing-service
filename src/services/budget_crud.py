@@ -3,8 +3,8 @@
 Stacked-budget semantics: ``create_budget`` inserts a fresh row every call;
 multiple concurrent active budgets per tenant are expected. ``delete_budget``
 soft-deletes (active=False). ``upsert_license_sync_budget`` is the one
-reconcile-in-place path, keyed on (license, period, source='license_sync', active)
-— the same key the partial unique index from alembic 0010 enforces.
+reconcile-in-place path, keyed on (license, period, scope, source='license_sync',
+active) — the same key the partial unique index from alembic 0066 enforces.
 
 All mutations FLUSH (not commit) — the caller owns the transaction boundary so
 audit-log writes land in the same transaction as the mutation.
@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from budget_scope import BudgetScope, require_paid_only_licence
 from models.db import NULL_LICENSE_ID, RequestQuotaConfig, TokenBudget
 from models.domain import BudgetPeriod
 from observability.metrics import (
@@ -109,6 +110,7 @@ async def create_budget(
     starts_at: datetime | None = None,
     expires_at: datetime | None = None,
     source: str = "manual",
+    scope: BudgetScope = BudgetScope.shared,
     session: AsyncSession | None = None,
 ) -> TokenBudget:
     """Insert a new TokenBudget row.
@@ -123,6 +125,8 @@ async def create_budget(
     """
     if session is None:
         raise ValueError("session is required")
+    if scope is BudgetScope.paid_only:
+        require_paid_only_licence(license_id)
 
     await _require_registered_tenant(tenant_id, source=source)
 
@@ -143,6 +147,7 @@ async def create_budget(
         expires_at=expires_at,
         consumed_tokens=Decimal("0"),
         source=source,
+        scope=scope,
     )
     session.add(budget)
     await session.flush()
@@ -154,11 +159,12 @@ async def _select_active_license_sync_budget(
     session: AsyncSession,
     license_id: uuid.UUID,
     period: str,
+    scope: BudgetScope = BudgetScope.shared,
 ) -> TokenBudget | None:
-    """The active license_sync row for a licence+period, if any.
+    """The active license_sync row for a licence+period+scope, if any.
 
     This predicate is the Python mirror of the partial unique index
-    ``uq_token_budgets_license_sync_active`` (alembic 0010). Keep them identical:
+    ``uq_token_budgets_license_sync_scope_active`` (alembic 0066). Keep them identical:
     if this SELECT is narrower than the index, the write path INSERTs into a
     constraint violation; if it is wider, the index rejects a row the code
     believed was new.
@@ -166,6 +172,7 @@ async def _select_active_license_sync_budget(
     stmt = select(TokenBudget).where(
         TokenBudget.license_id == license_id,
         TokenBudget.period == period,
+        TokenBudget.scope == scope,
         TokenBudget.source == "license_sync",
         TokenBudget.active.is_(True),
     )
@@ -181,11 +188,14 @@ async def upsert_license_sync_budget(
     budget_tokens: int,
     includes_input: bool = True,
     includes_output: bool = True,
+    scope: BudgetScope = BudgetScope.shared,
 ) -> tuple[TokenBudget, bool]:
     """Idempotent upsert for the license-sync code path.
 
-    The idempotency key is (license_id, period, source='license_sync', active) —
-    LICENCE-keyed, deliberately NOT tenant-keyed. Stacking is preserved for
+    The idempotency key is (license_id, period, scope, source='license_sync', active) —
+    LICENCE-keyed, deliberately NOT tenant-keyed. ``scope`` is in it so that a
+    licence's paid-only budget sits beside its shared one instead of overwriting it.
+    Stacking is preserved for
     source='manual' / 'topup'; only license_sync rows get reconciled in place.
 
     Behavior:
@@ -201,7 +211,7 @@ async def upsert_license_sync_budget(
     insert would set it). This key used to include tenant_id, which made a
     tenant change upstream miss the SELECT and INSERT a duplicate — the defect
     alembic 0010 repairs. Since 0010 also adds the partial unique index
-    ``uq_token_budgets_license_sync_active`` on (license_id, period) WHERE
+    (now ``uq_token_budgets_license_sync_scope_active``, alembic 0066) WHERE
     source='license_sync' AND active, that same miss would now raise
     IntegrityError instead; ``routers/budget.py`` catches only
     ``httpx.RequestError``, so it would 500 the whole reconcile run and roll back
@@ -219,6 +229,8 @@ async def upsert_license_sync_budget(
     await _require_registered_tenant(tenant_id, source="license_sync")
 
     lic_uuid = uuid.UUID(license_id)
+    if scope is BudgetScope.paid_only:
+        require_paid_only_licence(lic_uuid)
     period_value = period.value if isinstance(period, BudgetPeriod) else period
 
     def _apply(row: TokenBudget) -> None:
@@ -231,7 +243,7 @@ async def upsert_license_sync_budget(
         row.includes_output = includes_output
         row.updated_at = datetime.now(UTC)
 
-    existing = await _select_active_license_sync_budget(session, lic_uuid, period_value)
+    existing = await _select_active_license_sync_budget(session, lic_uuid, period_value, scope)
     if existing is not None:
         _apply(existing)
         await session.flush()
@@ -252,6 +264,7 @@ async def upsert_license_sync_budget(
         expires_at=None,
         consumed_tokens=Decimal("0"),
         source="license_sync",
+        scope=scope,
     )
     try:
         async with session.begin_nested():
@@ -261,7 +274,7 @@ async def upsert_license_sync_budget(
         # A concurrent writer inserted the row between our SELECT and INSERT.
         # The SAVEPOINT rollback leaves the caller's transaction usable, so
         # converge on the winner instead of propagating a 500.
-        existing = await _select_active_license_sync_budget(session, lic_uuid, period_value)
+        existing = await _select_active_license_sync_budget(session, lic_uuid, period_value, scope)
         if existing is None:
             # Not our uniqueness key — do not swallow an unrelated violation.
             raise
@@ -290,6 +303,7 @@ def _snapshot_budget(budget: TokenBudget) -> TokenBudget:
         expires_at=budget.expires_at,
         consumed_tokens=budget.consumed_tokens,
         source=budget.source,
+        scope=budget.scope,
         created_at=budget.created_at,
         updated_at=budget.updated_at,
     )

@@ -92,6 +92,16 @@ uv run ruff check src/ tests/ && uv run ruff format --check src/ tests/
 | POST | `/api/budget` | Create or update a token budget |
 | DELETE | `/api/budget/{budget_id}` | Deactivate a token budget |
 
+A budget has a `scope`. `shared` (the default) is the allowance every call may use. `paid_only`
+is a separate allowance of one licence for paid models:
+
+- Push it with `POST /api/budget` and `"scope": "paid_only"`. It never changes the shared row.
+- Reserve with `"scope": "paid_only"` and `license_id`. The refusal reasons are the usual ones:
+  `over_budget` when it is used up, `no_active_budget` when the licence has none. There is no
+  fallback to the shared budget.
+- Send `budget_scope: "paid_only"` on the cost event, or the spend is debited from `shared`.
+- Read it from `paid_only_budgets` in the status answers. `total_remaining` excludes it.
+
 ### Configuration
 
 | Method | Path | Description |

@@ -5,3 +5,11 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- Paid-only token budgets (alembic `0066`): `scope` (`shared` by default, or `paid_only`) on
+  `POST /api/budget`, `/reserve`, `/topup` and `/reset`, and `budget_scope` on cost events. A
+  paid-only budget belongs to one licence, sits beside its shared budget and never draws on it.
+  Status answers list them in `paid_only_budgets`; the existing totals stay shared-only.
+  An unknown scope is a 422, or the dead-letter reason `invalid_budget_scope` on an event.

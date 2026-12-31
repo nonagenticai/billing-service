@@ -155,6 +155,13 @@ record. Before ever arming it, review its shadow counter
 `billing_tenant_id_classification_rejected_total` by class over a window with
 real traffic.
 
+## Paid-only spend
+
+A call that spends a licence's paid-only budget must say so with `budget_scope: "paid_only"`,
+next to `license_id`. Billing does not infer it from the reservation, because a call can go
+ahead without one. Leave the field out for ordinary spend: absent means `shared`. Any other
+value is dead-lettered as `invalid_budget_scope`, so it is never charged to the wrong budget.
+
 ## Minimum viable emitter
 
 The whole emitter is ~30 lines of Python. Wrap it in
