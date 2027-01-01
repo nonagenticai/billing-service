@@ -172,7 +172,7 @@ async def release_budget_reservations(
     Runs AFTER the debit committed. The ``consumed_tokens`` column is the one
     budget counter; Redis only holds the in-flight reservation pool, which this
     releases by ``sum(d.debited_tokens for d in debits)``. No-op without a Redis
-    connection or with an empty debit list.
+    connection, or with an empty debit list on the shared scope.
 
     Split out of :func:`debit_budget` so a caller that owns the transaction
     (``commit=False``) can run it itself after its commit.
@@ -189,9 +189,14 @@ async def release_budget_reservations(
     release.
 
     ``scope``/``license_id`` name the pool the hold was taken from. A paid-only
-    settlement drains that licence's paid-only pool and never the tenant's.
+    settlement drains that licence's paid-only pool and never the tenant's. It releases
+    the named holds in full even when nothing was debited: a call that ended at zero
+    tokens must not keep its estimate blocked until the hold expires.
     """
-    if redis_conn is None or not debits:
+    by_handle = scope is BudgetScope.paid_only
+    # Without a licence there is no paid-only pool, so no hold to release.
+    names_a_hold = by_handle and handles and license_id not in (None, NULL_LICENSE_ID)
+    if redis_conn is None or not (debits or names_a_hold):
         return
     redis_total_debited = sum(d.debited_tokens for d in debits)
 
@@ -215,7 +220,9 @@ async def release_budget_reservations(
     # ``tokens`` keeps its existing meaning and position (the batch total) so the
     # handle-less path is bit-for-bit unchanged; ``handles`` is additive.
     pool_id = reservation_pool_id(tenant_id, scope, license_id)
-    await release_reservation(redis_conn, pool_id, redis_total_debited, handles=handles)
+    await release_reservation(
+        redis_conn, pool_id, redis_total_debited, handles=handles, by_handle=by_handle
+    )
 
 
 async def debit_budget(

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A paid-only hold is released in full, once, by the cost event that names it, also when the
+  call ended at 0 tokens. It used to stay until it expired (up to 600 s), or free only the
+  tokens used. Paid-only holds are now always kept by `reservation_id`; a paid event without
+  one releases nothing. Shared budgets are unchanged.
+
 ### Added
 
 - Paid-only token budgets (alembic `0066`): `scope` (`shared` by default, or `paid_only`) on

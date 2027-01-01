@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import uuid
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
@@ -17,6 +18,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fakeredis import FakeAsyncRedis as FakeRedis
+from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import select
 
@@ -85,7 +87,8 @@ async def _reserve(factory, redis, tenant, tokens, *, licence=None, scope=SHARED
 
 
 async def _held(redis, armed: bool, tenant: str, scope=SHARED, licence=None) -> int:
-    key = _tagged_reserved_key if armed else reserved_key
+    # A paid-only hold is kept by handle whichever protocol the shared budgets use.
+    key = _tagged_reserved_key if armed or scope is PAID else reserved_key
     return int(await redis.get(key(reservation_pool_id(tenant, scope, licence))) or 0)
 
 
@@ -474,6 +477,7 @@ class TestSettlement:
             license_id=str(lic) if with_licence else "",
             input_tokens="500",
             budget_scope="paid_only",
+            reservation_id=str(uuid.uuid4()),
         )
         assert await flush_costs([event], f, fake_redis) == 1  # stored and billed
         assert (await _consumed(f, pool), await _consumed(f, own)) == (0, 0)
@@ -575,6 +579,164 @@ class TestSettlement:
         assert await flush_costs([event], f, fake_redis) == 1
         debit.assert_not_awaited()
         assert await _consumed(f, paid) == 40
+
+
+@pytest.fixture
+async def redis():
+    """Real Redis when ``TEST_REDIS_URL`` names one, else fakeredis as in CI.
+
+    Every test below makes its own tenant, so nothing has to be flushed.
+    """
+    url = os.getenv("TEST_REDIS_URL")
+    conn = Redis.from_url(url, decode_responses=True) if url else FakeRedis(decode_responses=True)
+    yield conn
+    await conn.aclose()
+
+
+class TestHoldRelease:
+    """A paid hold ends with its call: in full, once, whatever the call used."""
+
+    CAP = 1_000
+
+    async def _tenant(self, factory, *licences: uuid.UUID) -> tuple[str, list[TokenBudget]]:
+        tenant = T(f"po-hold-{uuid.uuid4()}")
+        rows = [
+            make_budget(tenant=tenant, cap=self.CAP, license_id=lic, scope=PAID) for lic in licences
+        ]
+        await _seed(factory, *rows)
+        return tenant, rows
+
+    async def _in_flight(self, factory, redis, tenant, licence=None, scope=PAID) -> int:
+        """What the gate counts as held, as a refused reserve reports it."""
+        r = await _reserve(factory, redis, tenant, 10**9, licence=licence, scope=scope)
+        assert r["reason"] == "over_budget"
+        return r["in_flight_reserved_tokens"]
+
+    def _event(self, tenant, licence, tokens, hold, msg=None, **extra) -> dict:
+        return _make_cost(
+            _msg_id=msg or str(uuid.uuid4()),
+            tenant_id=tenant,
+            license_id=str(licence),
+            input_tokens=str(tokens),
+            output_tokens="0",
+            **({"reservation_id": hold} if hold else {}),
+            **({"budget_scope": "paid_only"} | extra),
+        )
+
+    @pytest.mark.parametrize("used", [0, 30, 100, 250])
+    async def test_the_whole_hold_goes_once_and_only_usage_is_debited(
+        self, db_session_factory, redis, both_protocols, used
+    ):
+        f, lic = db_session_factory, uuid.uuid4()
+        tenant, (paid,) = await self._tenant(f, lic)
+        mine = await _reserve(f, redis, tenant, 100, licence=lic, scope=PAID)
+        await _reserve(f, redis, tenant, 400, licence=lic, scope=PAID)
+
+        event = self._event(tenant, lic, used, mine["reservation_id"], msg=f"{tenant}-1")
+        assert await flush_costs([dict(event)], f, redis) == 1
+        assert await self._in_flight(f, redis, tenant, lic) == 400
+        assert await _consumed(f, paid) == used
+
+        # The same message again, and a second event of the same call.
+        assert await flush_costs([dict(event)], f, redis) == 0
+        again = self._event(tenant, lic, 0, mine["reservation_id"])
+        assert await flush_costs([again], f, redis) == 1
+        assert await self._in_flight(f, redis, tenant, lic) == 400
+        assert await _consumed(f, paid) == used
+
+    async def test_concurrent_events_release_each_hold_once(
+        self, db_session_factory, redis, both_protocols
+    ):
+        f, lic = db_session_factory, uuid.uuid4()
+        tenant, (paid,) = await self._tenant(f, lic)
+        holds = [
+            (await _reserve(f, redis, tenant, 100, licence=lic, scope=PAID))["reservation_id"]
+            for _ in range(5)
+        ]
+        # Four of the five calls end, each reported by three events in separate flushes.
+        flushes = [
+            flush_costs([self._event(tenant, lic, used, hold)], f, redis)
+            for hold in holds[:4]
+            for used in (0, 0, 10)
+        ]
+        assert await asyncio.gather(*flushes) == [1] * 12
+        assert await self._in_flight(f, redis, tenant, lic) == 100
+        assert await _consumed(f, paid) == 40
+
+    @pytest.mark.parametrize("used", [0, 50])
+    async def test_a_hold_of_someone_else_or_of_nobody_releases_nothing(
+        self, db_session_factory, redis, both_protocols, used
+    ):
+        f, a, b = db_session_factory, uuid.uuid4(), uuid.uuid4()
+        tenant, (paid_a, _) = await self._tenant(f, a, b)
+        other, _rows = await self._tenant(f, a)
+        pools = [(tenant, a), (tenant, b), (other, a)]
+        holds = [
+            (await _reserve(f, redis, t, 100, licence=lic, scope=PAID))["reservation_id"]
+            for t, lic in pools
+        ]
+        batch = [
+            self._event(tenant, a, used, hold) for hold in (holds[1], holds[2], str(uuid.uuid4()))
+        ]
+        assert await flush_costs(batch, f, redis) == 3
+        assert [await self._in_flight(f, redis, t, lic) for t, lic in pools] == [100] * 3
+        assert await _consumed(f, paid_a) == 3 * used
+
+    async def test_an_expired_hold_never_takes_a_live_one_with_it(
+        self, db_session_factory, redis, both_protocols
+    ):
+        f, lic = db_session_factory, uuid.uuid4()
+        tenant, _ = await self._tenant(f, lic)
+        short = await _reserve(f, redis, tenant, 300, licence=lic, scope=PAID, ttl=1)
+        long = await _reserve(f, redis, tenant, 400, licence=lic, scope=PAID, ttl=60)
+        await asyncio.sleep(2.1)
+        await _reserve(f, redis, tenant, 50, licence=lic, scope=PAID, ttl=60)
+        assert await self._in_flight(f, redis, tenant, lic) == 450
+
+        await flush_costs([self._event(tenant, lic, 300, short["reservation_id"])], f, redis)
+        assert await self._in_flight(f, redis, tenant, lic) == 450
+        await flush_costs([self._event(tenant, lic, 0, long["reservation_id"])], f, redis)
+        assert await self._in_flight(f, redis, tenant, lic) == 50
+
+    async def test_a_hold_goes_when_its_budget_was_switched_off_meanwhile(
+        self, db_session_factory, redis, both_protocols
+    ):
+        f, lic = db_session_factory, uuid.uuid4()
+        tenant, (paid,) = await self._tenant(f, lic)
+        hold = await _reserve(f, redis, tenant, 100, licence=lic, scope=PAID)
+
+        async def switch(active: bool) -> None:
+            async with f() as s:
+                (await s.get(TokenBudget, paid.id)).active = active
+                await s.commit()
+
+        await switch(False)
+        await flush_costs([self._event(tenant, lic, 30, hold["reservation_id"])], f, redis)
+        await switch(True)
+        assert await self._in_flight(f, redis, tenant, lic) == 0
+        assert await _consumed(f, paid) == 0
+
+    async def test_paid_spend_that_names_no_hold_leaves_every_hold(
+        self, db_session_factory, redis, both_protocols
+    ):
+        f, lic = db_session_factory, uuid.uuid4()
+        tenant, (paid,) = await self._tenant(f, lic)
+        await _reserve(f, redis, tenant, 100, licence=lic, scope=PAID)
+        assert await flush_costs([self._event(tenant, lic, 70, None)], f, redis) == 1
+        assert await self._in_flight(f, redis, tenant, lic) == 100
+        assert await _consumed(f, paid) == 70
+
+    async def test_a_shared_hold_is_settled_as_before(
+        self, db_session_factory, redis, both_protocols
+    ):
+        """Zero tokens release nothing; otherwise the protocol in force decides."""
+        f, tenant = db_session_factory, T(f"po-hold-{uuid.uuid4()}")
+        await _seed(f, make_budget(tenant=tenant, cap=self.CAP))
+        hold = (await _reserve(f, redis, tenant, 500))["reservation_id"]
+        for used, left in ((0, 500), (70, 0 if both_protocols else 430)):
+            event = self._event(tenant, uuid.uuid4(), used, hold, budget_scope="shared")
+            assert await flush_costs([event], f, redis) == 1
+            assert await self._in_flight(f, redis, tenant, scope=SHARED) == left
 
 
 class TestReadsAndReset:

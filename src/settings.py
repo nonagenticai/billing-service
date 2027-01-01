@@ -877,6 +877,7 @@ class Settings(BaseSettings):
             "and the spend cap fails OPEN by the overshoot. When True a settlement "
             "releases ONLY the reservations it names by handle, and tokens that "
             "arrive with no handle never touch the pool at all. "
+            "Paid-only budgets always work that way, whatever this flag says. "
             "⚠️ FLIPPING THIS TRUE IS THE MOMENT THE CAP STARTS FAILING CLOSED: "
             "until then every unattributed release is forgiven, and after it every "
             "unattributed release is ignored, so in-flight tokens that no "

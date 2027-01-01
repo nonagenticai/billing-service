@@ -2075,24 +2075,23 @@ async def flush_costs(
                         debits_total.labels(outcome="oversold").inc(oversold_steps)
                     if ok_steps:
                         debits_total.labels(outcome="ok").inc(ok_steps)
-                    if redis_conn is not None:
-                        # `handles` is this group's {reservation_id: tokens} map —
-                        # see its accumulation site for why it is a map. THIS call
-                        # is the per-batch settlement: `debits` below it is the
-                        # cascade over a single summed total for the whole group,
-                        # so the one release it performs covers every reservation
-                        # the batch touched and needs all of their handles at once.
-                        # `or {}` keeps the handle-less group (no producer
-                        # reserved) on the unchanged anonymous path rather than
-                        # passing None around.
-                        await release_budget_reservations(
-                            redis_conn,
-                            tenant_id,
-                            debits,
-                            handles=license_handles.get((tenant_id, lic_id, scope)) or {},
-                            scope=scope,
-                            license_id=lic_id,
-                        )
+            # `handles` is each group's {reservation_id: tokens} map — see its
+            # accumulation site for why it is a map. One call settles the whole
+            # group: `debits` is the cascade over a single summed total, so it needs
+            # the handles of every reservation the batch touched at once. Groups that
+            # debited nothing (zero tokens, no active budget) are included, because a
+            # paid-only hold ends with its call.
+            if redis_conn is not None:
+                for key in license_io:
+                    tenant_id, lic_id, scope = key
+                    await release_budget_reservations(
+                        redis_conn,
+                        tenant_id,
+                        license_debits.get(key, []),
+                        handles=license_handles.get(key) or {},
+                        scope=scope,
+                        license_id=lic_id,
+                    )
 
             # Release the EUR holds these events settled — by handle, so only
             # THESE reservations are discharged. Best-effort: the debit is
