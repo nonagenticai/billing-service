@@ -250,13 +250,14 @@ class TestReserve:
             make_budget(tenant=tenant, cap=100, license_id=lic, scope=PAID),
         )
         assert (await _reserve(f, fake_redis, tenant, 500))["allowed"]
-        assert (await _reserve(f, fake_redis, tenant, 100, licence=lic, scope=PAID, ttl=1))[
+        # Expiry counts whole seconds, so ttl=1 could end before the next reserve.
+        assert (await _reserve(f, fake_redis, tenant, 100, licence=lic, scope=PAID, ttl=2))[
             "allowed"
         ]
         full = await _reserve(f, fake_redis, tenant, 1, licence=lic, scope=PAID)
         assert full["reason"] == "over_budget"
 
-        await asyncio.sleep(2.1)
+        await asyncio.sleep(3.1)
         assert (await _reserve(f, fake_redis, tenant, 100, licence=lic, scope=PAID))["allowed"]
         assert await _held(fake_redis, both_protocols, tenant) == 500
 
