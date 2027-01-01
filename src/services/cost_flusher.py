@@ -1331,8 +1331,10 @@ async def flush_costs(
                     seen_in_batch.add(k)
                     batch_unique.append(p)
 
+                # Sorted: the insert locks the keys in this order, and a set's order differs
+                # between processes, so two flushers sharing keys could deadlock.
                 key_claim = pg_insert(ProcessedCostEventKey).values(
-                    [{"event_key": k} for k in seen_in_batch]
+                    [{"event_key": k} for k in sorted(seen_in_batch)]
                 )
                 key_claim = key_claim.on_conflict_do_nothing(index_elements=["event_key"])
                 claimed_keys = {

@@ -11,6 +11,8 @@ All notable changes to this project are documented here. The format follows
 - Two flushes at the same time could deadlock on `token_usage` or
   `billing_metering_monthly_usage` when their batches named the same licences in a different
   order. One was rolled back and replayed. Both now write these rows in unique-key order.
+- Two cost flushes at the same time could deadlock on `processed_cost_event_keys` when their
+  batches shared event keys. The keys are now claimed in sorted order.
 
 ### Added
 
