@@ -745,6 +745,7 @@ async def generate_billing(
                     else_=CostDaily.total_cost_usd,
                 )
             ).label("cost"),
+            func.coalesce(func.sum(CostDaily.request_count), 0).label("req"),
         )
         .where(
             CostDaily.tenant_id == tenant_id,
@@ -1478,6 +1479,7 @@ async def generate_billing(
             byo=crow.byo,
             input_tokens=crow.inp or 0,
             output_tokens=crow.outp or 0,
+            request_count=int(crow.req or 0),
         )
         billed = llm_line.billed_usd
         lu["llm_billed"] += billed
