@@ -594,6 +594,7 @@ async def release_reservation(
     tokens: int,
     *,
     handles: dict[str, int] | None = None,
+    by_handle: bool = False,
 ) -> int:
     """Release ``tokens`` from the tenant's in-flight reservation pool.
 
@@ -661,6 +662,9 @@ async def release_reservation(
       hold, so ``billing_budget_reserve_over_release_total`` becomes structurally
       unreachable and its rate falling to zero is the acceptance measurement.
 
+    ``by_handle=True`` settles by identity whatever the flag says. A paid-only pool
+    always does, because :func:`reserve_budget` always holds it that way.
+
     ⚠️ ``handles`` IS STILL IGNORED WHILE THE FLAG IS FALSE, and that is now the
     deliberate point rather than a consequence. ⭐ **CORRECTED** — this paragraph
     used to justify it by claiming "no handle was ever minted in that mode and no
@@ -679,7 +683,7 @@ async def release_reservation(
     """
     if redis_conn is None:
         return 0
-    if get_settings().budget_require_reservation_handle:
+    if by_handle or get_settings().budget_require_reservation_handle:
         return await _release_by_handle(redis_conn, tenant_id, tokens, handles or {})
     if tokens <= 0:
         return 0
@@ -970,7 +974,10 @@ async def reserve_budget(
     ``scope='paid_only'`` checks and holds against ONE licence's paid-only rows, in a
     Redis pool of its own (:func:`budget_scope.reservation_pool_id`). It requires
     ``license_id`` and never falls back to the shared allowance: no such row is
-    ``no_active_budget``, an exhausted one is ``over_budget``.
+    ``no_active_budget``, an exhausted one is ``over_budget``. Its holds are always kept
+    by handle, as if the flag below were True: each has its own expiry and its call
+    releases exactly that hold. The pooled key expires with its FIRST hold, so a later
+    hold's release could take a newer caller's tokens.
 
     Successful reservations get an ``EXPIRE`` so they auto-release. The
     actual cost is debited via the existing post-fact path
@@ -1109,7 +1116,9 @@ async def reserve_budget(
     # ADMISSION VERDICT, and therefore which pool a settlement drains. Minting and
     # the whole of the handle bookkeeping happen on EVERY reserve either way (see
     # `_RESERVE_SHADOW_LUA`), so the flip is now a one-structure change.
-    require_handle = get_settings().budget_require_reservation_handle
+    require_handle = (
+        scope is BudgetScope.paid_only or get_settings().budget_require_reservation_handle
+    )
     # ⛔ Minted in PYTHON, not in Lua. A script that generates its own identifier
     # is non-deterministic, which makes it unsafe to replicate and unsafe to
     # replay from the AOF.
