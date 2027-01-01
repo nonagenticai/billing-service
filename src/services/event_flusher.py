@@ -954,6 +954,16 @@ async def flush_events(
                         budget_denied,
                     ) in monthly_counts.items()
                 ]
+                # The upsert locks rows in the order listed. Sort by uq_monthly_usage so that
+                # concurrent flushers naming the same licences cannot deadlock.
+                monthly_rows.sort(
+                    key=lambda r: (
+                        r["license_id"],
+                        r["subject_id"],
+                        r["plan_id"],
+                        r["month_start"],
+                    )
+                )
                 monthly_stmt = pg_insert(MeteringMonthlyUsage).values(monthly_rows)
                 monthly_stmt = monthly_stmt.on_conflict_do_update(
                     constraint="uq_monthly_usage",
