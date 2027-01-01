@@ -1331,8 +1331,10 @@ async def flush_costs(
                     seen_in_batch.add(k)
                     batch_unique.append(p)
 
+                # Sorted: the insert locks the keys in this order, and a set's order differs
+                # between processes, so two flushers sharing keys could deadlock.
                 key_claim = pg_insert(ProcessedCostEventKey).values(
-                    [{"event_key": k} for k in seen_in_batch]
+                    [{"event_key": k} for k in sorted(seen_in_batch)]
                 )
                 key_claim = key_claim.on_conflict_do_nothing(index_elements=["event_key"])
                 claimed_keys = {
@@ -1940,6 +1942,16 @@ async def flush_costs(
                         outp,
                     ) in token_counts.items()
                 ]
+                # The upsert locks rows in the order listed. Sort by uq_token_usage so that
+                # concurrent flushers naming the same licences cannot deadlock.
+                token_rows.sort(
+                    key=lambda r: (
+                        r["tenant_id"],
+                        r["license_id"],
+                        r["period_type"],
+                        r["period_start"],
+                    )
+                )
                 token_stmt = pg_insert(TokenUsage).values(token_rows)
                 token_stmt = token_stmt.on_conflict_do_update(
                     constraint="uq_token_usage",
