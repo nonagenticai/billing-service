@@ -1940,6 +1940,16 @@ async def flush_costs(
                         outp,
                     ) in token_counts.items()
                 ]
+                # The upsert locks rows in the order listed. Sort by uq_token_usage so that
+                # concurrent flushers naming the same licences cannot deadlock.
+                token_rows.sort(
+                    key=lambda r: (
+                        r["tenant_id"],
+                        r["license_id"],
+                        r["period_type"],
+                        r["period_start"],
+                    )
+                )
                 token_stmt = pg_insert(TokenUsage).values(token_rows)
                 token_stmt = token_stmt.on_conflict_do_update(
                     constraint="uq_token_usage",

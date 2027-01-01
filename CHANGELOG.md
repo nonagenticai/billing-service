@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Two flushes at the same time could deadlock on `token_usage` or
+  `billing_metering_monthly_usage` when their batches named the same licences in a different
+  order. One was rolled back and replayed. Both now write these rows in unique-key order.
+
 ### Added
 
 - Paid-only token budgets (alembic `0066`): `scope` (`shared` by default, or `paid_only`) on
