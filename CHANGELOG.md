@@ -10,10 +10,18 @@ All notable changes to this project are documented here. The format follows
 
 - The router's hold-release event (`usage_extra.hold_release = 1`) and its zero-token
   non-request paid events (an overloaded provider, or a paid call its 580 s limit ended before
-  anything was produced) are no longer counted as requests in `billing_cost_daily` or
-  `billing_cost_actor_daily`, and no longer meet a per-request markup surcharge. They keep their
-  zero tokens/cost and reservation handle, so holds are still released. Per-request surcharges
-  on cost lines now use the rollup's request count; a real 0-token request still counts.
+  anything was produced) no longer count in `billing_cost_daily.request_count` or
+  `billing_cost_actor_daily.request_count`. The corrected rollup count is now passed into the
+  LLM cost-line markup at every call site (`services.billing.generate_billing`,
+  `routers.billing.compute_billing_overview`, `services.admin_aggregate.system_usage`, and
+  `routers.usage` series + breakdown) — the first time a `surcharge_per_request_usd` rule can be
+  charged on LLM lines, because those call sites previously omitted `request_count` (default 0).
+  No live rule sets a per-request surcharge today, so this is inert live. Tokens, cost and the
+  reservation handle are unchanged, so holds are still released. A real 0-token request still
+  counts. Historical rollup rows keep their old inflated counts until re-rolled by the trailing
+  reconcile window or a manual restatement, which is deliberate. Known router-side gap handled
+  separately: a completed paid streaming call whose provider reports 0/0 tokens emits
+  `paid_only`, 0 tokens and no `estimated` marker, so it is currently treated as a non-request.
 - A paid-only hold is released in full, once, by the cost event that names it, also when the
   call ended at 0 tokens. It used to stay until it expired (up to 600 s), or free only the
   tokens used. Paid-only holds are now always kept by `reservation_id`; a paid event without

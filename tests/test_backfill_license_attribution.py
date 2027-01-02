@@ -748,3 +748,147 @@ async def test_revert_path_restores_exact_pre_run_state_on_grain_mismatch(
     assert set(by_project) == {project_a, project_b}
     assert by_project[project_a].total_cost_usd == _Decimal("1.500000")
     assert by_project[project_b].total_cost_usd == _Decimal("4.500000")
+
+
+# --------------------------------------------------------------------------
+# Non-request events: the grain/money controls must match the live rollup
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+async def test_non_request_events_do_not_trip_grain_or_money_controls(
+    db_session_factory, monkeypatch, capsys
+):
+    """A day carrying a non-request event must restate cleanly.
+
+    Covers both controls at once:
+
+    * ``EVENT_GRAIN_SQL`` must count requests with the same non-request
+      exclusion ``rollup_engine.rollup_daily`` uses — otherwise the events'
+      raw ``count(*)`` (2) disagrees with the restated daily count (1) and the
+      run aborts and reverts.
+    * The money control must compare the USD total only. The pre-existing
+      daily row simulates a historical rollup written BEFORE the request-count
+      fix (inflated request_count=2); the re-roll correctly writes 1. Treating
+      the old request total as part of the money invariant would abort.
+    """
+    from models.db import CostDaily
+
+    tenant = T("backfill-non-request")
+    licence = _uuid.uuid4()
+    subject = _uuid.uuid4()
+    project = _uuid.uuid4()
+    day = (datetime.now(_UTC) - timedelta(days=4)).date()
+    at = datetime.combine(day, datetime.min.time(), tzinfo=_UTC) + timedelta(hours=12)
+
+    async with db_session_factory() as session:
+        # The real request that the backfill attributes.
+        await session.execute(
+            _text(
+                "INSERT INTO billing_cost_events "
+                "(id, tenant_id, license_id, subject_id, project_id, service_key, "
+                " provider, input_tokens, output_tokens, cost_usd, cost_source, "
+                " created_at, event_ts) "
+                "VALUES (:id, :t, NULL, :s, CAST(:proj AS uuid), :sk, :p, 100, 50, "
+                "        CAST(:c AS numeric), 'asserted', :ts, :ts)"
+            ),
+            {
+                "id": _uuid.uuid4(),
+                "t": tenant,
+                "s": subject,
+                "proj": project,
+                "sk": _SERVICE_KEY,
+                "p": "claude",
+                "c": "1.250000",
+                "ts": at,
+            },
+        )
+        # A billable non-request on the same day (subject = tenant so it is not
+        # a backfill candidate); it keeps cost 0 and must not count as a request.
+        await session.execute(
+            _text(
+                "INSERT INTO billing_cost_events "
+                "(id, tenant_id, license_id, subject_id, project_id, service_key, "
+                " provider, input_tokens, output_tokens, cost_usd, cost_source, "
+                " usage_extra, budget_scope, created_at, event_ts) "
+                "VALUES (:id, :t, NULL, :t, CAST(:proj AS uuid), :sk, :p, 0, 0, "
+                "        CAST(:c AS numeric), 'inference-router', "
+                "        CAST(:ue AS jsonb), 'paid_only', :ts, :ts)"
+            ),
+            {
+                "id": _uuid.uuid4(),
+                "t": tenant,
+                "proj": project,
+                "sk": _SERVICE_KEY,
+                "p": "claude",
+                "c": "0",
+                "ue": '{"hold_release": 1}',
+                "ts": at,
+            },
+        )
+        await session.commit()
+
+    await rollup_daily(db_session_factory, day)
+
+    # Simulate a pre-change historical rollup: inflated request_count = count(*).
+    async with db_session_factory() as session:
+        await session.execute(
+            _text(
+                "UPDATE billing_cost_daily SET request_count = 2 "
+                "WHERE tenant_id = :t AND bucket_date = :d"
+            ),
+            {"t": tenant, "d": day},
+        )
+        await session.commit()
+
+    monkeypatch.setattr(
+        _mod, "get_settings", lambda: SimpleNamespace(cost_attribution_app_by_service_key="x")
+    )
+    monkeypatch.setattr(_mod, "parse_service_key_app_map", lambda _raw: {_SERVICE_KEY: _APP})
+
+    async def _windows(_settings):
+        return {str(licence): (None, None)}
+
+    monkeypatch.setattr(_mod, "fetch_license_windows", _windows)
+
+    async def _resolution_map(_session):
+        return {(str(tenant), _APP): licence}
+
+    monkeypatch.setattr(_mod, "get_resolution_map", _resolution_map)
+
+    async def _init_db(_settings):
+        return None
+
+    monkeypatch.setattr(_mod, "init_db", _init_db)
+    monkeypatch.setattr(_mod, "get_session_factory", lambda: db_session_factory)
+
+    rc = await _mod._run(apply=True, batch=100)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+
+    async with db_session_factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    _select(CostDaily).where(
+                        CostDaily.tenant_id == tenant, CostDaily.bucket_date == day
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        attributed = (
+            await session.execute(
+                _text(
+                    "SELECT count(*) FROM billing_cost_events "
+                    "WHERE tenant_id = :t AND license_id = :l "
+                    "AND cost_source LIKE '%' || :marker"
+                ),
+                {"t": tenant, "l": licence, "marker": _mod.BACKFILL_MARKER},
+            )
+        ).scalar_one()
+
+    assert sum(r.request_count for r in rows) == 1, "the non-request event was counted as a request"
+    assert sum((r.total_cost_usd for r in rows), _Decimal("0")) == _Decimal("1.250000")
+    assert attributed == 1

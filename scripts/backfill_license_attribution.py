@@ -74,17 +74,25 @@ frozen SQL imported from migration 0013, and that was a money-grade defect:
   bucket a charge belongs to.
 
 Neither shows up in a money total — regrouping and re-dating preserve
-``sum(total_cost_usd)`` and ``sum(request_count)`` over the affected date set —
-which is exactly why the original invariant read HELD while the grain was being
-destroyed. The guard is therefore in two parts now (see ``_run``):
+``sum(total_cost_usd)`` and the events-derived ``sum(request_count)`` over the
+affected date set — which is exactly why the original invariant read HELD while
+the grain was being destroyed. The guard is therefore in two parts now (see
+``_run``):
 
-1. the money control, unchanged: the affected dates' daily totals must not move;
+1. the money control: the affected dates' ``sum(total_cost_usd)`` must not
+   move. It deliberately does NOT compare pre-existing
+   ``billing_cost_daily.request_count`` with the restated value: a historical
+   row written before the non-request event exclusion landed carries an
+   inflated count, and re-rolling it correctly lowers it once. Request counts
+   are checked against the events by part 2 instead;
 2. the GRAIN control: the per-``(bucket_date, project_id)`` money/request tuple
    derived FROM THE EVENTS must be identical before and after the UPDATE (this
    script writes only ``license_id``/``cost_source``, so it can never move a row
    between projects or days), and the restated ``billing_cost_daily`` must agree
-   with that events-derived grain. Part 2 is what a 0013-shaped restatement
-   fails.
+   with that events-derived grain. The event-side request count applies the
+   same non-request exclusion as ``rollup_engine.rollup_daily``
+   (``services.non_request.non_request_sql``). Part 2 is what a 0013-shaped
+   restatement fails.
 
 ⛔ Row COUNT is deliberately NOT asserted: re-attribution genuinely merges and
 splits rows as the ``license_id``/``cost_source`` grouping changes.
@@ -115,15 +123,17 @@ from datetime import datetime
 from typing import Any
 
 import httpx
-from sqlalchemy import text
+from sqlalchemy import Date, case, func, select, text
 
 from db import get_session_factory, init_db  # type: ignore[import-not-found]
+from models.db import NULL_PROJECT_ID, CostEvent  # type: ignore[import-not-found]
 from service_auth import ServiceTokenProvider  # type: ignore[import-not-found]
 from services.license_resolver import (  # type: ignore[import-not-found]
     get_resolution_map,
     parse_service_key_app_map,
     resolve_license,
 )
+from services.non_request import non_request_sql  # type: ignore[import-not-found]
 from services.rollup_engine import rollup_daily  # type: ignore[import-not-found]
 from settings import get_settings  # type: ignore[import-not-found]
 
@@ -162,8 +172,13 @@ UPDATE billing_cost_events
    AND license_id IS NULL
 """
 
+# The money control compares USD only. request_count is events-derived now (the
+# live engine excludes router non-request events), so a pre-existing rollup row
+# written before that exclusion legitimately changes its count when re-rolled
+# once; the grain control below checks the restated request count against the
+# events. Row count is still read for the report line only.
 TOTALS_SQL = """
-SELECT count(*), coalesce(sum(total_cost_usd), 0), coalesce(sum(request_count), 0)
+SELECT count(*), coalesce(sum(total_cost_usd), 0)
   FROM billing_cost_daily
  WHERE bucket_date = ANY(:dates)
 """
@@ -183,23 +198,35 @@ SELECT count(*), coalesce(sum(total_cost_usd), 0), coalesce(sum(request_count), 
 #     — the `_cproj` expression, including the nullif that reclassifies a
 #     project_id forging its own tenant id onto the project-less sentinel;
 #   * the money is `sum(cost_usd)` (NULL, i.e. unpriced, is SKIPPED by sum, as in
-#     the engine) and the request count is `count(*)`;
+#     the engine) and the request count is the SAME non-request exclusion
+#     `rollup_engine.rollup_daily` applies (`services.non_request.
+#     non_request_sql`), NOT `count(*)`;
 #   * excluded (parked) rows are out, matching the engine's
 #     `excluded_from_billing IS false`.
-# If the engine's grouping changes, this must change with it — a drifting control
-# is worse than none, because it reports green about a different question.
-EVENT_GRAIN_SQL = """
-SELECT (coalesce(event_ts, created_at) AT TIME ZONE 'UTC')::date AS bucket_date,
-       coalesce(nullif(project_id, tenant_id),
-                '00000000-0000-0000-0000-000000000004'::uuid) AS project_id,
-       coalesce(sum(cost_usd), 0)       AS total_cost_usd,
-       count(*)                         AS request_count
-  FROM billing_cost_events
- WHERE (coalesce(event_ts, created_at) AT TIME ZONE 'UTC')::date = ANY(:dates)
-   AND excluded_from_billing = false
- GROUP BY 1, 2
- ORDER BY 1, 2
-"""
+# It is built from the SAME SQLAlchemy model and predicate as the engine so a
+# drifting control cannot report green about a different question.
+_EVENT_GRAIN_DAY = func.cast(
+    func.timezone("UTC", func.coalesce(CostEvent.event_ts, CostEvent.created_at)), Date
+)
+_EVENT_GRAIN_PROJECT = func.coalesce(
+    func.nullif(CostEvent.project_id, CostEvent.tenant_id), NULL_PROJECT_ID
+)
+_EVENT_GRAIN_REQUEST = case((non_request_sql(CostEvent), 0), else_=1)
+
+
+def _event_grain_stmt(dates: Any) -> Any:
+    return (
+        select(
+            _EVENT_GRAIN_DAY.label("bucket_date"),
+            _EVENT_GRAIN_PROJECT.label("project_id"),
+            func.coalesce(func.sum(CostEvent.cost_usd), 0).label("total_cost_usd"),
+            func.coalesce(func.sum(_EVENT_GRAIN_REQUEST), 0).label("request_count"),
+        )
+        .where(_EVENT_GRAIN_DAY.in_(dates), CostEvent.excluded_from_billing.is_(False))
+        .group_by(_EVENT_GRAIN_DAY, _EVENT_GRAIN_PROJECT)
+        .order_by(_EVENT_GRAIN_DAY, _EVENT_GRAIN_PROJECT)
+    )
+
 
 DAILY_GRAIN_SQL = """
 SELECT bucket_date,
@@ -473,7 +500,7 @@ async def _run(apply: bool, batch: int) -> int:
 
         params_totals = {"dates": ordered_dates}
         before_totals = (await session.execute(text(TOTALS_SQL), params_totals)).one()
-        before_grain = _grain((await session.execute(text(EVENT_GRAIN_SQL), params_totals)).all())
+        before_grain = _grain((await session.execute(_event_grain_stmt(ordered_dates))).all())
 
         written = 0
         for chunk_start in range(0, len(updates), batch):
@@ -514,12 +541,16 @@ async def _run(apply: bool, batch: int) -> int:
 
     async with factory() as session:
         after_totals = (await session.execute(text(TOTALS_SQL), params_totals)).one()
-        after_grain = _grain((await session.execute(text(EVENT_GRAIN_SQL), params_totals)).all())
+        after_grain = _grain((await session.execute(_event_grain_stmt(ordered_dates))).all())
         daily_grain = _grain((await session.execute(text(DAILY_GRAIN_SQL), params_totals)).all())
 
-        # ── CONTROL 1: the money. Re-attribution moves a charge between grouping
-        # keys; it can never change what was charged.
-        money_ok = (before_totals[1], before_totals[2]) == (after_totals[1], after_totals[2])
+        # ── CONTROL 1: the money (USD). Re-attribution moves a charge between
+        # grouping keys; it can never change what was charged. request_count is
+        # deliberately excluded here: a historical daily row written before the
+        # non-request exclusion legitimately changes its count when restated
+        # once, and the grain control below checks the corrected count against
+        # the events.
+        money_ok = before_totals[1] == after_totals[1]
 
         # ── CONTROL 2: the grain. Two assertions, and they fail for different
         # reasons — keep both.
@@ -565,10 +596,7 @@ async def _run(apply: bool, batch: int) -> int:
 
             why = []
             if not money_ok:
-                why.append(
-                    f"MONEY moved: usd {before_totals[1]} -> {after_totals[1]}, "
-                    f"requests {before_totals[2]} -> {after_totals[2]}"
-                )
+                why.append(f"MONEY moved: usd {before_totals[1]} -> {after_totals[1]}")
             if not events_grain_ok:
                 why.append(
                     "the EVENTS' per-(bucket_date, project_id) grain changed — this run "
@@ -590,14 +618,15 @@ async def _run(apply: bool, batch: int) -> int:
             )
             return 1
 
+        events_requests = sum(int(v[1] or 0) for v in after_grain.values())
         print(
             f"\nAttributed {written} row(s) and restated billing_cost_daily for "
             f"{len(ordered_dates)} UTC date(s) via services.rollup_engine.rollup_daily.\n"
-            f"  money invariant HELD: usd {before_totals[1]} -> {after_totals[1]}, "
-            f"requests {before_totals[2]} -> {after_totals[2]} "
+            f"  money invariant HELD: usd {before_totals[1]} -> {after_totals[1]} "
             f"(daily rows {before_totals[0]} -> {after_totals[0]}, regrouping only)\n"
             f"  grain invariant HELD: {len(after_grain)} (bucket_date, project_id) "
-            "bucket(s) reproduced exactly from the events"
+            f"bucket(s) reproduced exactly from the events "
+            f"(request_count {events_requests}, events-derived)"
         )
     return 0
 
