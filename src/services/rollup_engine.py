@@ -42,6 +42,7 @@ from models.db import (
 from services.funding import FUNDING_UNKNOWN
 from services.license_resolver import parse_service_key_app_map
 from services.metering_status import denied_sql_expr
+from services.non_request import non_request_sql
 from settings import get_settings
 
 logger = structlog.stdlib.get_logger(__name__)
@@ -809,6 +810,13 @@ async def rollup_daily(
         # neither rather than fabricate one. It is the SAME approximation
         # `services.license_resolver.resolve_license` already ships with.
 
+        # Router events that are NOT requests (hold release, overloaded attempt,
+        # stop before anything was produced) still carry their tokens/cost and
+        # reservation_id, but must not count in request_count — see
+        # services/non_request.py for the verified router contract.
+        _non_request = non_request_sql(CostEvent)
+        _request_row = case((_non_request, 0), else_=1)
+
         cost_stmt = (
             select(
                 CostEvent.tenant_id,
@@ -840,7 +848,7 @@ async def rollup_daily(
                 func.coalesce(func.sum(CostEvent.cost_usd), 0).label("cost"),
                 # NULL when no event in the group reported a vendor cost — never coalesced to 0.
                 func.sum(CostEvent.vendor_cost_usd).label("vendor_cost"),
-                func.count().label("cnt"),
+                func.coalesce(func.sum(_request_row), 0).label("cnt"),
                 # How many of this group's rows could not be PRICED at all
                 # (`cost_usd IS NULL`). Counted in the SAME aggregate that does the
                 # summing, for exactly the reason given on `ts_fallbacks` below: the
@@ -1113,7 +1121,7 @@ async def rollup_daily(
                     func.coalesce(func.sum(CostEvent.output_tokens), 0).label("outp"),
                     func.coalesce(func.sum(CostEvent.cost_usd), 0).label("cost"),
                     func.sum(CostEvent.vendor_cost_usd).label("vendor_cost"),
-                    func.count().label("cnt"),
+                    func.coalesce(func.sum(_request_row), 0).label("cnt"),
                 )
                 .where(
                     CostEvent.created_at >= day_start,

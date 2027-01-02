@@ -114,6 +114,7 @@ async def system_usage(
             func.sum(CostDaily.total_input_tokens).label("input_tokens"),
             func.sum(CostDaily.total_output_tokens).label("output_tokens"),
             func.sum(CostDaily.total_cost_usd).label("incurred_cost"),
+            func.coalesce(func.sum(CostDaily.request_count), 0).label("req"),
         )
         .where(
             CostDaily.bucket_date >= start_d,
@@ -263,6 +264,7 @@ async def system_usage(
             byo=r.byo,
             input_tokens=inp,
             output_tokens=outp,
+            request_count=int(r.req or 0),
         )
         agg["billed"] += billed
 

@@ -501,6 +501,7 @@ def _billed_for_line(
     byo: bool,
     input_tokens: int,
     output_tokens: int,
+    request_count: int = 0,
 ) -> Decimal:
     """Per-line billed amount, or the incurred cost when no tenant context.
 
@@ -537,6 +538,7 @@ def _billed_for_line(
         byo=byo,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        request_count=request_count,
     )
     return billed
 
@@ -677,6 +679,7 @@ async def _usage_series_payload(
             func.sum(CostDaily.total_input_tokens).label("inp"),
             func.sum(CostDaily.total_output_tokens).label("outp"),
             func.sum(CostDaily.total_cost_usd).label("cost"),
+            func.coalesce(func.sum(CostDaily.request_count), 0).label("req"),
         )
         .where(
             scope(CostDaily),
@@ -713,6 +716,7 @@ async def _usage_series_payload(
             byo=r.byo,
             input_tokens=inp,
             output_tokens=outp,
+            request_count=int(r.req or 0),
         )
         estimate = _provider_estimate_for_line(
             markup,
@@ -882,6 +886,7 @@ async def _usage_breakdown_payload(
             func.sum(CostDaily.total_input_tokens).label("inp"),
             func.sum(CostDaily.total_output_tokens).label("outp"),
             func.sum(CostDaily.total_cost_usd).label("cost"),
+            func.coalesce(func.sum(CostDaily.request_count), 0).label("req"),
         )
         .where(
             scope(CostDaily),
@@ -917,6 +922,7 @@ async def _usage_breakdown_payload(
             byo=r.byo,
             input_tokens=inp,
             output_tokens=outp,
+            request_count=int(r.req or 0),
         )
         estimate = _provider_estimate_for_line(
             markup,

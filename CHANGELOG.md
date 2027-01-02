@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The router's hold-release event (`usage_extra.hold_release = 1`) and its zero-token
+  non-request paid events (an overloaded provider, or a paid call its 580 s limit ended before
+  anything was produced) are no longer counted as requests in `billing_cost_daily` or
+  `billing_cost_actor_daily`, and no longer meet a per-request markup surcharge. They keep their
+  zero tokens/cost and reservation handle, so holds are still released. Per-request surcharges
+  on cost lines now use the rollup's request count; a real 0-token request still counts.
 - A paid-only hold is released in full, once, by the cost event that names it, also when the
   call ended at 0 tokens. It used to stay until it expired (up to 600 s), or free only the
   tokens used. Paid-only holds are now always kept by `reservation_id`; a paid event without

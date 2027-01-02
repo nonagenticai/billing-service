@@ -164,6 +164,7 @@ async def compute_billing_overview(month: str, session: AsyncSession) -> Billing
             func.sum(CostDaily.total_input_tokens).label("inp"),
             func.sum(CostDaily.total_output_tokens).label("outp"),
             func.sum(CostDaily.total_cost_usd).label("cost"),
+            func.coalesce(func.sum(CostDaily.request_count), 0).label("req"),
         )
         .where(
             CostDaily.bucket_date >= month_start,
@@ -395,6 +396,7 @@ async def compute_billing_overview(month: str, session: AsyncSession) -> Billing
             byo=c.byo,
             input_tokens=int(c.inp or 0),
             output_tokens=int(c.outp or 0),
+            request_count=int(c.req or 0),
         )
         customer_by_tenant[tid] += billed
 
