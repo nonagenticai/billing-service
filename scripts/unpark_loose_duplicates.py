@@ -68,9 +68,11 @@ import importlib.util
 import sys
 from pathlib import Path
 
-from sqlalchemy import text
+from sqlalchemy import Date, case, func, select, text
 
 from db import get_session_factory, init_db  # type: ignore[import-not-found]
+from models.db import NULL_PROJECT_ID, CostEvent  # type: ignore[import-not-found]
+from services.non_request import non_request_sql  # type: ignore[import-not-found]
 from services.rollup_engine import rollup_daily  # type: ignore[import-not-found]
 from settings import get_settings  # type: ignore[import-not-found]
 
@@ -127,19 +129,31 @@ UPDATE billing_cost_events
 
 # ⛔ MIRRORS `rollup_engine.rollup_daily`'s cost aggregate — see the identical
 # block in scripts/backfill_license_attribution.py for why each expression is
-# what it is. If the engine's grouping changes, this must change with it.
-EVENT_GRAIN_SQL = """
-SELECT (coalesce(event_ts, created_at) AT TIME ZONE 'UTC')::date AS bucket_date,
-       coalesce(nullif(project_id, tenant_id),
-                '00000000-0000-0000-0000-000000000004'::uuid) AS project_id,
-       coalesce(sum(cost_usd), 0)       AS total_cost_usd,
-       count(*)                         AS request_count
-  FROM billing_cost_events
- WHERE (coalesce(event_ts, created_at) AT TIME ZONE 'UTC')::date = ANY(:dates)
-   AND excluded_from_billing = false
- GROUP BY 1, 2
- ORDER BY 1, 2
-"""
+# what it is. The request count applies the SAME non-request exclusion as the
+# live engine (`services.non_request.non_request_sql`), NOT `count(*)`; it is
+# built from the same model and predicate so the control cannot drift.
+_EVENT_GRAIN_DAY = func.cast(
+    func.timezone("UTC", func.coalesce(CostEvent.event_ts, CostEvent.created_at)), Date
+)
+_EVENT_GRAIN_PROJECT = func.coalesce(
+    func.nullif(CostEvent.project_id, CostEvent.tenant_id), NULL_PROJECT_ID
+)
+_EVENT_GRAIN_REQUEST = case((non_request_sql(CostEvent), 0), else_=1)
+
+
+def _event_grain_stmt(dates: list) -> object:
+    return (
+        select(
+            _EVENT_GRAIN_DAY.label("bucket_date"),
+            _EVENT_GRAIN_PROJECT.label("project_id"),
+            func.coalesce(func.sum(CostEvent.cost_usd), 0).label("total_cost_usd"),
+            func.coalesce(func.sum(_EVENT_GRAIN_REQUEST), 0).label("request_count"),
+        )
+        .where(_EVENT_GRAIN_DAY.in_(dates), CostEvent.excluded_from_billing.is_(False))
+        .group_by(_EVENT_GRAIN_DAY, _EVENT_GRAIN_PROJECT)
+        .order_by(_EVENT_GRAIN_DAY, _EVENT_GRAIN_PROJECT)
+    )
+
 
 DAILY_GRAIN_SQL = """
 SELECT bucket_date,
@@ -264,7 +278,7 @@ async def _run(apply: bool) -> int:
 
     async with factory() as session:
         params = {"dates": dates}
-        event_grain = _grain((await session.execute(text(EVENT_GRAIN_SQL), params)).all())
+        event_grain = _grain((await session.execute(_event_grain_stmt(dates))).all())
         daily_grain = _grain((await session.execute(text(DAILY_GRAIN_SQL), params)).all())
 
         # THE CONTROL. Not a money invariant — un-parking is SUPPOSED to move
